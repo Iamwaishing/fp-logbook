@@ -4,7 +4,7 @@
  * ============================================================================
  */
 (function () {
-  const APP_VERSION = '2.1.1';
+  const APP_VERSION = '2.1.2';
   const SESSION_KEY = 'couple_logbook_session_v1';
   const DRAFT_KEY = 'couple_logbook_draft_v1';
   const MOODS = ['🥰', '✨', '😋', '☕', '🌿', '🎉', '😴', '🥹'];
