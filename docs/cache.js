@@ -94,6 +94,21 @@
     }
   }
 
+  async function getCount() {
+    try {
+      const db = await openDb();
+      if (!db) return 0;
+      return await new Promise(function (resolve) {
+        const tx = db.transaction(STORE_NAME, 'readonly');
+        const req = tx.objectStore(STORE_NAME).count();
+        req.onsuccess = function () { resolve(req.result || 0); };
+        req.onerror = function () { resolve(0); };
+      });
+    } catch (e) {
+      return 0;
+    }
+  }
+
   async function clearAll() {
     try {
       const db = await openDb();
@@ -109,5 +124,5 @@
     }
   }
 
-  window.PhotoCache = { get: get, set: set, clearAll: clearAll };
+  window.PhotoCache = { get: get, set: set, getCount: getCount, clearAll: clearAll };
 })();

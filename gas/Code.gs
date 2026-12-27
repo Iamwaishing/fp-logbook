@@ -186,6 +186,16 @@ function doPost(e) {
         return jsonResponse_(handleUpdateEntry_(body, currentUser, config));
       case 'delete_entry':
         return jsonResponse_(handleDeleteEntry_(body));
+      case 'get_trash':
+        return jsonResponse_(handleGetTrash_());
+      case 'restore_entry':
+        return jsonResponse_(handleRestoreEntry_(body));
+      case 'permanent_delete_entry':
+        return jsonResponse_(handlePermanentDeleteEntry_(body, config));
+      case 'empty_trash':
+        return jsonResponse_(handleEmptyTrash_(config));
+      case 'update_config':
+        return jsonResponse_(handleUpdateConfig_(body, currentUser, config));
       case 'toggle_like':
         return jsonResponse_(handleToggleLike_(body, currentUser));
       case 'get_photo_batch':
@@ -308,12 +318,12 @@ function verifySession_(token, config) {
  * ========================================================================== */
 
 function handleGetBootstrap_(currentUser, config) {
-  const entries = readAllEntries_();
   return {
     ok: true,
     user: currentUser,
     meta: buildPublicMeta_(config),
-    entries: entries
+    entries: readAllEntries_(),
+    trash: readTrashEntries_()
   };
 }
 
@@ -447,13 +457,218 @@ function handleDeleteEntry_(body) {
       return { ok: false, error: 'NOT_FOUND', message: '找不到該篇紀錄' };
     }
 
-    // 軟刪除：僅標記 deleted=TRUE，保留資料與 Drive 原圖防誤刪
+    // 軟刪除：先移入垃圾桶，用戶可於「垃圾桶」分頁還原或永久刪除
     sheet.getRange(rowIdx, 14).setValue(new Date().toISOString());
     sheet.getRange(rowIdx, 15).setValue('TRUE');
     return { ok: true, id: targetId };
   } finally {
     lock.releaseLock();
   }
+}
+
+function handleGetTrash_() {
+  return {
+    ok: true,
+    trash: readTrashEntries_()
+  };
+}
+
+function handleRestoreEntry_(body) {
+  const targetId = String(body.id || '').trim();
+  if (!targetId) {
+    return { ok: false, error: 'MISSING_ID', message: '缺少紀錄 ID' };
+  }
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    const sheet = getEntriesSheet_();
+    const rowIdx = findEntryRowIndex_(sheet, targetId);
+    if (rowIdx === -1) {
+      return { ok: false, error: 'NOT_FOUND', message: '找不到該篇紀錄' };
+    }
+
+    sheet.getRange(rowIdx, 14).setValue(new Date().toISOString());
+    sheet.getRange(rowIdx, 15).setValue('');
+    const row = sheet.getRange(rowIdx, 1, 1, ENTRIES_HEADERS.length).getValues()[0];
+    return { ok: true, entry: rowToEntry_(row) };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function handlePermanentDeleteEntry_(body, config) {
+  const targetId = String(body.id || '').trim();
+  if (!targetId) {
+    return { ok: false, error: 'MISSING_ID', message: '缺少紀錄 ID' };
+  }
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    const sheet = getEntriesSheet_();
+    const rowIdx = findEntryRowIndex_(sheet, targetId);
+    if (rowIdx === -1) {
+      return { ok: false, error: 'NOT_FOUND', message: '找不到該篇紀錄' };
+    }
+
+    const row = sheet.getRange(rowIdx, 1, 1, ENTRIES_HEADERS.length).getValues()[0];
+    const deletedFlag = String(row[14] || '').trim().toUpperCase();
+    if (deletedFlag !== 'TRUE') {
+      return { ok: false, error: 'NOT_IN_TRASH', message: '僅可永久刪除位於垃圾桶內的紀錄' };
+    }
+
+    const photos = safeJsonParse_(row[9], []);
+    const removedFiles = trashEntryPhotos_(photos, config);
+
+    // 真正從 Google Sheet 刪除此列
+    sheet.deleteRow(rowIdx);
+    return { ok: true, id: targetId, removedFiles: removedFiles };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function handleEmptyTrash_(config) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    const sheet = getEntriesSheet_();
+    const lastRow = sheet.getLastRow();
+    if (lastRow <= 1) {
+      return { ok: true, deletedEntries: 0, removedFiles: 0 };
+    }
+
+    const rows = sheet.getRange(2, 1, lastRow - 1, ENTRIES_HEADERS.length).getValues();
+    let deletedEntries = 0;
+    let removedFiles = 0;
+
+    // 由下往上刪除列，確保行號不會錯位
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const deletedFlag = String(rows[i][14] || '').trim().toUpperCase();
+      if (deletedFlag === 'TRUE') {
+        const photos = safeJsonParse_(rows[i][9], []);
+        removedFiles += trashEntryPhotos_(photos, config);
+        sheet.deleteRow(i + 2);
+        deletedEntries++;
+      }
+    }
+
+    return { ok: true, deletedEntries: deletedEntries, removedFiles: removedFiles };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function trashEntryPhotos_(photos, config) {
+  if (!Array.isArray(photos) || photos.length === 0) return 0;
+  const allowedFolderIds = [config.drive_folder_id, config.thumb_folder_id].filter(Boolean);
+  let count = 0;
+
+  photos.forEach(function (p) {
+    if (!p) return;
+    [p.fullId, p.thumbId].forEach(function (fileId) {
+      if (!fileId || typeof fileId !== 'string') return;
+      try {
+        const file = DriveApp.getFileById(fileId);
+        // 安全保護：只允許刪除位於本 Log Book 相簿資料夾內的檔案
+        if (isFileInAllowedFolders_(file, allowedFolderIds)) {
+          file.setTrashed(true);
+          count++;
+        }
+      } catch (err) {
+        Logger.log('Skip deleting missing Drive file ' + fileId + ': ' + err.message);
+      }
+    });
+  });
+  return count;
+}
+
+function handleUpdateConfig_(body, currentUser) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    const sheet = getSpreadsheet_().getSheetByName(SHEET_CONFIG);
+    if (!sheet) {
+      return { ok: false, error: 'CONFIG_NOT_FOUND', message: '找不到 Config 分頁' };
+    }
+
+    // 僅允許更新顯示相關設定，絕不允許從網頁改動白名單 Email 或系統 ID
+    const updates = {};
+    if (body.coupleTitle !== undefined) {
+      const title = String(body.coupleTitle).trim().slice(0, 60);
+      if (title) updates.couple_title = title;
+    }
+    if (body.anniversaryDate !== undefined) {
+      const d = String(body.anniversaryDate).trim();
+      if (d === '' || /^\d{4}-\d{2}-\d{2}$/.test(d)) {
+        updates.anniversary_date = d;
+      }
+    }
+    if (body.user1Name !== undefined) {
+      const n1 = String(body.user1Name).trim().slice(0, 24);
+      if (n1) updates.user1_name = n1;
+    }
+    if (body.user1Color !== undefined && /^#[0-9a-fA-F]{6}$/.test(String(body.user1Color).trim())) {
+      updates.user1_color = String(body.user1Color).trim();
+    }
+    if (body.user2Name !== undefined) {
+      const n2 = String(body.user2Name).trim().slice(0, 24);
+      if (n2) updates.user2_name = n2;
+    }
+    if (body.user2Color !== undefined && /^#[0-9a-fA-F]{6}$/.test(String(body.user2Color).trim())) {
+      updates.user2_color = String(body.user2Color).trim();
+    }
+
+    const data = sheet.getDataRange().getValues();
+    const keyRowMap = {};
+    for (let i = 1; i < data.length; i++) {
+      const k = String(data[i][0] || '').trim();
+      if (k) keyRowMap[k] = i + 1;
+    }
+
+    Object.keys(updates).forEach(function (key) {
+      if (keyRowMap[key]) {
+        const cell = sheet.getRange(keyRowMap[key], 2);
+        cell.setNumberFormat('@').setValue(updates[key]);
+      } else {
+        sheet.appendRow([key, updates[key], '由網頁設定頁建立']);
+        const r = sheet.getLastRow();
+        sheet.getRange(r, 2).setNumberFormat('@').setValue(updates[key]);
+      }
+    });
+
+    const refreshedConfig = readConfig_();
+    const refreshedUser = findWhitelistedUser_(currentUser.email, refreshedConfig) || currentUser;
+    return {
+      ok: true,
+      user: refreshedUser,
+      meta: buildPublicMeta_(refreshedConfig)
+    };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function readTrashEntries_() {
+  const sheet = getEntriesSheet_();
+  const lastRow = sheet.getLastRow();
+  if (lastRow <= 1) return [];
+
+  const rows = sheet.getRange(2, 1, lastRow - 1, ENTRIES_HEADERS.length).getValues();
+  const trashed = [];
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const id = String(row[0] || '').trim();
+    const deleted = String(row[14] || '').trim().toUpperCase();
+    if (!id || deleted !== 'TRUE') continue;
+    trashed.push(rowToEntry_(row));
+  }
+
+  trashed.sort(function (a, b) {
+    return (b.updatedAt || b.date).localeCompare(a.updatedAt || a.date);
+  });
+  return trashed;
 }
 
 function handleToggleLike_(body, currentUser) {

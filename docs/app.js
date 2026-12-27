@@ -1,40 +1,40 @@
 /**
  * ============================================================================
- * Couple Log Book — 主應用程式邏輯 (GitHub Pages + 優化版模式二)
+ * Couple Log Book v2 — 主應用程式邏輯 (GitHub Pages + 優化版模式二)
  * ============================================================================
  */
 (function () {
   const SESSION_KEY = 'couple_logbook_session_v1';
   const DRAFT_KEY = 'couple_logbook_draft_v1';
   const MOODS = ['🥰', '✨', '😋', '☕', '🌿', '🎉', '😴', '🥹'];
+  const PRESET_COLORS = ['#E57C98', '#9E88DC', '#F09A7B', '#6DB3A8', '#74A9DF', '#D99B52'];
   const PHOTO_BATCH_SIZE = 6;
 
   const cfg = window.LOGBOOK_CONFIG || {};
 
-  // Application State
   const state = {
     sessionToken: null,
     user: null,
     meta: { coupleTitle: cfg.FALLBACK_TITLE || 'Our Log Book', anniversaryDate: '', users: [] },
     entries: [],
+    trash: [],
     activeTab: 'timeline',
     authorFilter: 'all',
     tagFilter: 'all',
     searchQuery: '',
-    photoDataMap: {}, // fileId -> dataUrl (in-memory for current session)
+    photoDataMap: {},
     inFlightIds: new Set(),
     // Composer
     editingId: null,
     draftMood: '🥰',
-    draftExistingPhotos: [], // [{ fullId, thumbId, mimeType, name }]
-    draftNewFiles: [],       // [{ file, previewUrl }]
+    draftExistingPhotos: [],
+    draftNewFiles: [],
     isSubmitting: false,
     // Lightbox
     lightboxEntry: null,
     lightboxIndex: 0
   };
 
-  // DOM Shortcuts
   const $ = function (id) { return document.getElementById(id); };
 
   /* ==========================================================================
@@ -43,8 +43,10 @@
 
   function init() {
     $('login-brand-title').textContent = cfg.FALLBACK_TITLE || 'Our Log Book';
+    preventPinchZoom();
     bindEvents();
     renderMoodPicker();
+    renderPresetColors();
 
     if (!isConfigured()) {
       $('setup-notice').classList.remove('hidden');
@@ -53,6 +55,12 @@
 
     initGoogleSignInButton();
     tryRestoreSession();
+  }
+
+  function preventPinchZoom() {
+    // 防止 iOS Safari 雙指或手勢意外縮放整個介面
+    document.addEventListener('gesturestart', function (e) { e.preventDefault(); });
+    document.addEventListener('gesturechange', function (e) { e.preventDefault(); });
   }
 
   function isConfigured() {
@@ -65,16 +73,31 @@
   }
 
   function bindEvents() {
+    // Tabs
     $('tab-timeline').addEventListener('click', function () { setActiveTab('timeline'); });
     $('tab-gallery').addEventListener('click', function () { setActiveTab('gallery'); });
+    $('tab-trash').addEventListener('click', function () { setActiveTab('trash'); });
+    $('tab-settings').addEventListener('click', function () { setActiveTab('settings'); });
+
+    // Header actions
     $('toggle-search-btn').addEventListener('click', toggleSearchDrawer);
     $('search-input').addEventListener('input', function (e) {
       state.searchQuery = e.target.value.trim().toLowerCase();
+      if (state.activeTab !== 'timeline') setActiveTab('timeline');
       renderTimeline();
     });
     $('refresh-btn').addEventListener('click', function () { fetchBootstrap(true); });
-    $('logout-btn').addEventListener('click', logout);
     $('fab-new-entry').addEventListener('click', function () { openComposer(null); });
+
+    // Trash & Settings actions
+    $('empty-trash-btn').addEventListener('click', confirmEmptyTrash);
+    $('settings-save-btn').addEventListener('click', saveSettingsConfig);
+    $('clear-cache-btn').addEventListener('click', clearLocalPhotoCache);
+    $('logout-btn').addEventListener('click', logout);
+
+    ['settings-u1-color', 'settings-u2-color'].forEach(function (id) {
+      $(id).addEventListener('input', syncColorSwatches);
+    });
 
     // Composer events
     $('composer-cancel-btn').addEventListener('click', closeComposer);
@@ -94,6 +117,7 @@
 
     // Lightbox events
     $('lightbox-close-btn').addEventListener('click', closeLightbox);
+    $('lightbox-load-hd-btn').addEventListener('click', loadCurrentLightboxFullPhoto);
     $('lightbox-modal').addEventListener('click', function (e) {
       if (e.target === $('lightbox-modal')) closeLightbox();
     });
@@ -104,6 +128,29 @@
         if (e.key === 'ArrowRight') stepLightbox(1);
       }
     });
+  }
+
+  /* ==========================================================================
+   * Global Loading Pop-up Overlay (#1 & #9)
+   * ======================================================================== */
+
+  function showLoading(title, subtitle, progressPercent) {
+    $('loading-title').textContent = title || '處理中…';
+    $('loading-subtitle').textContent = subtitle || '';
+    const wrap = $('loading-progress-wrap');
+    const fill = $('loading-progress-fill');
+    if (typeof progressPercent === 'number') {
+      wrap.classList.remove('hidden');
+      fill.style.width = Math.max(0, Math.min(100, progressPercent)) + '%';
+    } else {
+      wrap.classList.add('hidden');
+      fill.style.width = '0%';
+    }
+    $('loading-overlay').classList.remove('hidden');
+  }
+
+  function hideLoading() {
+    $('loading-overlay').classList.add('hidden');
   }
 
   /* ==========================================================================
@@ -190,6 +237,7 @@
     state.sessionToken = null;
     state.user = null;
     state.entries = [];
+    state.trash = [];
     state.photoDataMap = {};
     state.inFlightIds.clear();
     if (window.PhotoCache) {
@@ -221,7 +269,7 @@
   }
 
   /* ==========================================================================
-   * Backend API Client (CORS-safe text/plain JSON POST for Apps Script)
+   * Backend API Client
    * ======================================================================== */
 
   async function apiPost(action, payload, requireAuth) {
@@ -242,7 +290,7 @@
     try {
       json = JSON.parse(text);
     } catch (e) {
-      throw new Error('後端回應格式異常，請確認 Apps Script 已正確部署為「任何人」存取。');
+      throw new Error('後端回應格式異常，請確認 Apps Script 已正確部署最新版本。');
     }
 
     if (requireAuth !== false && !json.ok && (json.error === 'UNAUTHORIZED' || json.error === 'SESSION_EXPIRED' || json.error === 'FORBIDDEN')) {
@@ -273,6 +321,7 @@
       state.user = res.user;
       state.meta = res.meta || state.meta;
       state.entries = res.entries || [];
+      state.trash = Array.isArray(res.trash) ? res.trash : [];
       persistSession();
       renderHeader();
       renderAll();
@@ -285,7 +334,7 @@
   }
 
   /* ==========================================================================
-   * Header & Navigation Rendering
+   * Header & 4-Tab Navigation
    * ======================================================================== */
 
   function renderHeader() {
@@ -307,6 +356,19 @@
       $('header-user-name').textContent = state.user.name || state.user.email;
       $('header-user-dot').style.backgroundColor = state.user.color || '#E57C98';
     }
+
+    renderTrashBadge();
+  }
+
+  function renderTrashBadge() {
+    const badge = $('trash-badge');
+    const count = state.trash.length;
+    if (count > 0) {
+      badge.textContent = count > 99 ? '99+' : String(count);
+      badge.classList.remove('hidden');
+    } else {
+      badge.classList.add('hidden');
+    }
   }
 
   function calcDaysTogether(dateStr) {
@@ -321,17 +383,33 @@
 
   function setActiveTab(tab) {
     state.activeTab = tab;
-    $('tab-timeline').classList.toggle('active', tab === 'timeline');
-    $('tab-gallery').classList.toggle('active', tab === 'gallery');
-    $('panel-timeline').classList.toggle('hidden', tab !== 'timeline');
-    $('panel-gallery').classList.toggle('hidden', tab !== 'gallery');
-    loadVisibleThumbnails();
+    const tabs = ['timeline', 'gallery', 'trash', 'settings'];
+    tabs.forEach(function (t) {
+      $('tab-' + t).classList.toggle('active', t === tab);
+      $('panel-' + t).classList.toggle('hidden', t !== tab);
+    });
+
+    // 只在時間軸與相簿牆顯示右下角新增按鈕，避免遮擋設定與垃圾桶按鈕
+    const showFab = tab === 'timeline' || tab === 'gallery';
+    $('fab-new-entry').classList.toggle('hidden', !showFab);
+
+    if (tab === 'timeline' || tab === 'gallery') {
+      loadVisibleThumbnails();
+    } else if (tab === 'trash') {
+      renderTrash();
+    } else if (tab === 'settings') {
+      populateSettingsForm();
+      refreshCacheStats();
+    }
   }
 
   function toggleSearchDrawer() {
     const drawer = $('search-drawer');
-    drawer.classList.toggle('hidden');
-    if (!drawer.classList.contains('hidden')) {
+    const btn = $('toggle-search-btn');
+    const willOpen = drawer.classList.contains('hidden');
+    drawer.classList.toggle('hidden', !willOpen);
+    btn.classList.toggle('active', willOpen);
+    if (willOpen) {
       $('search-input').focus();
     }
   }
@@ -341,10 +419,16 @@
    * ======================================================================== */
 
   function renderAll() {
+    renderTrashBadge();
     renderAuthorFilterPills();
     renderTagChips();
     renderTimeline();
     renderGallery();
+    renderTrash();
+    if (state.activeTab === 'settings') {
+      populateSettingsForm();
+      refreshCacheStats();
+    }
   }
 
   function resolveUserDisplay(email, fallbackName) {
@@ -404,7 +488,8 @@
       if (state.authorFilter !== 'all' && e.authorEmail !== state.authorFilter) return false;
       if (state.tagFilter !== 'all' && (e.tags || []).indexOf(state.tagFilter) === -1) return false;
       if (state.searchQuery) {
-        const hay = [e.title, e.content, e.location, (e.tags || []).join(' '), e.authorName, e.date].join(' ').toLowerCase();
+        const author = resolveUserDisplay(e.authorEmail, e.authorName);
+        const hay = [e.title, e.content, e.location, (e.tags || []).join(' '), author.name, e.date].join(' ').toLowerCase();
         if (hay.indexOf(state.searchQuery) === -1) return false;
       }
       return true;
@@ -454,18 +539,17 @@
           '<div class="entry-footer">' +
             '<div class="entry-tags">' + tagsHtml + '</div>' +
             '<div class="entry-actions">' +
-              '<button type="button" class="like-btn" data-action="like" data-id="' + escapeAttr(entry.id) + '">' +
-                (iLiked ? '❤️' : '🤍') + (likedBy.length > 0 ? ' <span>' + likedBy.length + '</span>' : '') +
+              '<button type="button" class="entry-action-btn' + (iLiked ? ' liked' : '') + '" data-action="like" data-id="' + escapeAttr(entry.id) + '">' +
+                (iLiked ? '❤️' : '🤍') + (likedBy.length > 0 ? '<span>' + likedBy.length + '</span>' : '') +
               '</button>' +
-              '<button type="button" data-action="edit" data-id="' + escapeAttr(entry.id) + '">編輯</button>' +
-              '<button type="button" class="del-btn" data-action="delete" data-id="' + escapeAttr(entry.id) + '">刪除</button>' +
+              '<button type="button" class="entry-action-btn" data-action="edit" data-id="' + escapeAttr(entry.id) + '">編輯</button>' +
+              '<button type="button" class="entry-action-btn danger" data-action="delete" data-id="' + escapeAttr(entry.id) + '">刪除</button>' +
             '</div>' +
           '</div>' +
         '</article>'
       );
     }).join('');
 
-    // Wire up clicks
     list.querySelectorAll('[data-open-lightbox]').forEach(function (el) {
       el.addEventListener('click', function () {
         openLightbox(el.getAttribute('data-open-lightbox'), Number(el.getAttribute('data-photo-idx')));
@@ -478,7 +562,7 @@
       btn.addEventListener('click', function () { openComposer(btn.getAttribute('data-id')); });
     });
     list.querySelectorAll('[data-action="delete"]').forEach(function (btn) {
-      btn.addEventListener('click', function () { confirmDeleteEntry(btn.getAttribute('data-id')); });
+      btn.addEventListener('click', function () { confirmSoftDeleteEntry(btn.getAttribute('data-id')); });
     });
 
     loadVisibleThumbnails();
@@ -579,7 +663,259 @@
   }
 
   /* ==========================================================================
-   * Optimized Mode 2: Private Thumbnail Batch Loader + IndexedDB Cache
+   * Trash Panel (#7 — Restore & Permanent Delete Sheet + Drive)
+   * ======================================================================== */
+
+  function renderTrash() {
+    const list = $('trash-list');
+    const count = state.trash.length;
+    $('trash-count-label').textContent = '垃圾桶共 ' + count + ' 篇紀錄';
+    $('empty-trash-btn').classList.toggle('hidden', count === 0);
+
+    if (count === 0) {
+      list.innerHTML =
+        '<div class="empty-state">' +
+          '<div class="empty-icon">✨</div>' +
+          '<div>垃圾桶目前係空嘅！</div>' +
+        '</div>';
+      return;
+    }
+
+    list.innerHTML = state.trash.map(function (entry) {
+      const author = resolveUserDisplay(entry.authorEmail, entry.authorName);
+      const photoCount = (entry.photos || []).length;
+      return (
+        '<article class="trash-card">' +
+          '<div class="entry-meta" style="margin-bottom:0">' +
+            '<span class="entry-date">' + escapeHtml(entry.date.replace(/-/g, ' / ')) + '</span>' +
+            '<span class="entry-author">' +
+              '<span class="user-dot" style="background:' + escapeAttr(author.color) + '"></span>' +
+              '<span>' + escapeHtml(author.name) + '</span>' +
+              (photoCount > 0 ? '<span>· 📷 ' + photoCount + ' 張相</span>' : '') +
+            '</span>' +
+          '</div>' +
+          '<h3 class="trash-card-title">' + escapeHtml(entry.title || '（無標題紀錄）') + '</h3>' +
+          (entry.content ? '<p class="trash-card-excerpt">' + escapeHtml(entry.content) + '</p>' : '') +
+          '<div class="trash-card-actions">' +
+            '<button type="button" class="btn-md btn-secondary" data-trash-restore="' + escapeAttr(entry.id) + '">↩ 還原紀錄</button>' +
+            '<button type="button" class="btn-md btn-danger-soft" data-trash-purge="' + escapeAttr(entry.id) + '">🗑 永久刪除</button>' +
+          '</div>' +
+        '</article>'
+      );
+    }).join('');
+
+    list.querySelectorAll('[data-trash-restore]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        restoreFromTrash(btn.getAttribute('data-trash-restore'));
+      });
+    });
+    list.querySelectorAll('[data-trash-purge]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        confirmPermanentDelete(btn.getAttribute('data-trash-purge'));
+      });
+    });
+  }
+
+  async function restoreFromTrash(entryId) {
+    showLoading('正在還原回憶…', '同步更新 Google Sheet 中');
+    try {
+      const res = await apiPost('restore_entry', { id: entryId });
+      hideLoading();
+      if (!res.ok) {
+        showToast(res.message || '還原失敗');
+        return;
+      }
+      state.trash = state.trash.filter(function (e) { return e.id !== entryId; });
+      if (res.entry) {
+        state.entries.unshift(res.entry);
+        state.entries.sort(function (a, b) {
+          if (a.date !== b.date) return b.date.localeCompare(a.date);
+          return (b.createdAt || '').localeCompare(a.createdAt || '');
+        });
+      }
+      renderAll();
+      showToast('已還原至時間軸 ✨');
+    } catch (err) {
+      hideLoading();
+      showToast('還原失敗：' + err.message);
+    }
+  }
+
+  async function confirmPermanentDelete(entryId) {
+    const entry = state.trash.find(function (e) { return e.id === entryId; });
+    const photoCount = entry && entry.photos ? entry.photos.length : 0;
+    const msg = photoCount > 0
+      ? '⚠️ 確定要永久刪除這篇紀錄嗎？\n\n將會：\n1. 從 Google Sheet 永久刪除此行紀錄\n2. 將對應的 ' + photoCount + ' 張雲端相片（原圖及縮圖）移入 Google Drive 垃圾桶\n\n此動作無法在網頁內復原。'
+      : '⚠️ 確定要從 Google Sheet 永久刪除這篇紀錄嗎？此動作無法復原。';
+
+    if (!window.confirm(msg)) return;
+
+    showLoading('正在永久刪除…', '正在移除 Google Sheet 紀錄與雲端相片');
+    try {
+      const res = await apiPost('permanent_delete_entry', { id: entryId });
+      hideLoading();
+      if (!res.ok) {
+        showToast(res.message || '永久刪除失敗');
+        return;
+      }
+      if (entry && entry.photos) {
+        entry.photos.forEach(function (p) {
+          delete state.photoDataMap[p.thumbId];
+          delete state.photoDataMap[p.fullId];
+        });
+      }
+      state.trash = state.trash.filter(function (e) { return e.id !== entryId; });
+      renderAll();
+      showToast('已徹底刪除紀錄與對應雲端相片');
+    } catch (err) {
+      hideLoading();
+      showToast('永久刪除失敗：' + err.message);
+    }
+  }
+
+  async function confirmEmptyTrash() {
+    if (state.trash.length === 0) return;
+    if (!window.confirm('⚠️ 確定要清空整個垃圾桶（共 ' + state.trash.length + ' 篇）嗎？\n\n所有垃圾桶內的 Google Sheet 紀錄及對應雲端相片都會被永久刪除！')) {
+      return;
+    }
+    showLoading('正在清空垃圾桶…', '正在清理 Google Sheet 與雲端相片');
+    try {
+      const res = await apiPost('empty_trash', {});
+      hideLoading();
+      if (!res.ok) {
+        showToast(res.message || '清空失敗');
+        return;
+      }
+      state.trash = [];
+      renderAll();
+      showToast('已清空垃圾桶（共移除 ' + (res.deletedEntries || 0) + ' 篇紀錄）');
+    } catch (err) {
+      hideLoading();
+      showToast('清空失敗：' + err.message);
+    }
+  }
+
+  /* ==========================================================================
+   * Settings Panel (#2 Cache Clear & #8 Config Sheet Editor)
+   * ======================================================================== */
+
+  function renderPresetColors() {
+    document.querySelectorAll('.preset-colors').forEach(function (container) {
+      const targetId = container.getAttribute('data-target-color');
+      container.innerHTML = PRESET_COLORS.map(function (hex) {
+        return '<button type="button" class="preset-color-dot" style="background:' + hex + '" data-hex="' + hex + '" aria-label="選取顏色 ' + hex + '"></button>';
+      }).join('');
+      container.querySelectorAll('.preset-color-dot').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          $(targetId).value = btn.getAttribute('data-hex');
+          syncColorSwatches();
+        });
+      });
+    });
+  }
+
+  function syncColorSwatches() {
+    $('settings-u1-swatch').style.backgroundColor = $('settings-u1-color').value;
+    $('settings-u2-swatch').style.backgroundColor = $('settings-u2-color').value;
+  }
+
+  function populateSettingsForm() {
+    $('settings-title').value = state.meta.coupleTitle || '';
+    $('settings-anniversary').value = state.meta.anniversaryDate || '';
+
+    const users = state.meta.users || [];
+    const u1 = users[0] || { email: '未設定', name: '我', color: '#E57C98' };
+    const u2 = users[1] || { email: '未設定', name: 'BB', color: '#9E88DC' };
+
+    $('settings-u1-email').textContent = u1.email || '未設定';
+    $('settings-u1-name').value = u1.name || '';
+    $('settings-u1-color').value = /^#[0-9a-fA-F]{6}$/.test(u1.color || '') ? u1.color : '#E57C98';
+
+    $('settings-u2-email').textContent = u2.email || '未設定';
+    $('settings-u2-name').value = u2.name || '';
+    $('settings-u2-color').value = /^#[0-9a-fA-F]{6}$/.test(u2.color || '') ? u2.color : '#9E88DC';
+
+    syncColorSwatches();
+
+    if (state.user) {
+      $('settings-account-desc').textContent = '目前登入：' + state.user.name + '（' + state.user.email + '）';
+    }
+  }
+
+  async function saveSettingsConfig() {
+    const coupleTitle = $('settings-title').value.trim();
+    const anniversaryDate = $('settings-anniversary').value.trim();
+    const user1Name = $('settings-u1-name').value.trim();
+    const user1Color = $('settings-u1-color').value.trim();
+    const user2Name = $('settings-u2-name').value.trim();
+    const user2Color = $('settings-u2-color').value.trim();
+
+    if (!coupleTitle) {
+      showToast('請填寫 Log Book 標題');
+      return;
+    }
+
+    showLoading('正在儲存設定…', '同步寫入 Google Sheet Config 分頁');
+    try {
+      const res = await apiPost('update_config', {
+        coupleTitle: coupleTitle,
+        anniversaryDate: anniversaryDate,
+        user1Name: user1Name,
+        user1Color: user1Color,
+        user2Name: user2Name,
+        user2Color: user2Color
+      });
+      hideLoading();
+      if (!res.ok) {
+        showToast(res.message || '儲存設定失敗');
+        return;
+      }
+      state.user = res.user || state.user;
+      state.meta = res.meta || state.meta;
+      persistSession();
+      renderHeader();
+      renderAll();
+      showToast('設定已更新並寫入 Google Sheet ✨');
+    } catch (err) {
+      hideLoading();
+      showToast('儲存失敗：' + err.message);
+    }
+  }
+
+  async function refreshCacheStats() {
+    const el = $('settings-cache-desc');
+    if (!window.PhotoCache || !window.PhotoCache.getCount) {
+      el.textContent = '目前瀏覽器不支援本機快取統計。';
+      return;
+    }
+    const count = await window.PhotoCache.getCount();
+    el.textContent = '目前手機本機已快取 ' + count + ' 個私密相片檔（縮圖／原圖），清除後不影響雲端原圖，亦不會登出。';
+  }
+
+  async function clearLocalPhotoCache() {
+    if (!window.confirm('確定要清除手機本機的相片快取嗎？（雲端相片不會受影響，之後瀏覽會自動重新從 Drive 載入）')) {
+      return;
+    }
+    showLoading('正在清除相片快取…', '清空本機 IndexedDB 快取中');
+    try {
+      state.photoDataMap = {};
+      state.inFlightIds.clear();
+      if (window.PhotoCache) {
+        await window.PhotoCache.clearAll();
+      }
+      await refreshCacheStats();
+      renderTimeline();
+      renderGallery();
+      hideLoading();
+      showToast('已清除所有本機相片快取 🧹');
+    } catch (err) {
+      hideLoading();
+      showToast('清除失敗：' + err.message);
+    }
+  }
+
+  /* ==========================================================================
+   * Optimized Mode 2: Private Thumbnail Loader + IndexedDB Cache
    * ======================================================================== */
 
   async function loadVisibleThumbnails() {
@@ -598,7 +934,6 @@
 
     if (missingIds.length === 0) return;
 
-    // Step 1: Check IndexedDB local cache first (0ms instant hit)
     const needRemote = [];
     for (let i = 0; i < missingIds.length; i++) {
       const id = missingIds[i];
@@ -613,7 +948,6 @@
       }
     }
 
-    // Step 2: Fetch remaining private thumbnails in small fast batches from Apps Script
     for (let start = 0; start < needRemote.length; start += PHOTO_BATCH_SIZE) {
       const batch = needRemote.slice(start, start + PHOTO_BATCH_SIZE);
       try {
@@ -629,7 +963,7 @@
           });
         }
       } catch (err) {
-        // Silently allow retry on refresh
+        // Retry on refresh
       } finally {
         batch.forEach(function (id) { state.inFlightIds.delete(id); });
       }
@@ -647,7 +981,7 @@
   }
 
   /* ==========================================================================
-   * Lightbox Viewer (Instant Thumb -> Seamless Private Full-Res Upgrade)
+   * Lightbox Viewer (#5 Manual HD Original Button + #9 Loading Pop-up)
    * ======================================================================== */
 
   async function openLightbox(entryId, photoIndex) {
@@ -682,8 +1016,8 @@
     const nav = $('lightbox-nav');
     if (photos.length > 1) {
       nav.innerHTML =
-        '<button type="button" class="lightbox-btn" id="lb-prev">← 上一張</button>' +
-        '<button type="button" class="lightbox-btn" id="lb-next">下一張 →</button>';
+        '<button type="button" class="btn-sm btn-lightbox" id="lb-prev">← 上一張</button>' +
+        '<button type="button" class="btn-sm btn-lightbox" id="lb-next">下一張 →</button>';
       $('lb-prev').addEventListener('click', function () { stepLightbox(-1); });
       $('lb-next').addEventListener('click', function () { stepLightbox(1); });
     } else {
@@ -692,18 +1026,10 @@
 
     const imgEl = $('lightbox-img');
     const badgeEl = $('lightbox-hd-badge');
+    const loadHdBtn = $('lightbox-load-hd-btn');
     const dlEl = $('lightbox-download');
-    dlEl.classList.add('hidden');
 
-    // 1. Show cached thumbnail immediately so there is zero blank delay
-    const thumbUrl = state.photoDataMap[photo.thumbId];
-    if (thumbUrl) {
-      imgEl.src = thumbUrl;
-    }
-
-    // 2. Check cache or fetch 100% private full-resolution photo from Drive
-    const currentIdxSnapshot = state.lightboxIndex;
-    const currentEntrySnapshot = entry.id;
+    // 先檢查高清原圖是否已在本機快取（如已快取直接顯示原圖，免重下載）
     let fullUrl = state.photoDataMap[photo.fullId];
     if (!fullUrl && window.PhotoCache) {
       fullUrl = await window.PhotoCache.get(photo.fullId);
@@ -712,35 +1038,63 @@
     if (fullUrl) {
       state.photoDataMap[photo.fullId] = fullUrl;
       imgEl.src = fullUrl;
-      badgeEl.textContent = '🔒 已載入私人高清原圖';
+      badgeEl.textContent = '🔒 私人高清原圖（已快取）';
+      loadHdBtn.classList.add('hidden');
       dlEl.href = fullUrl;
       dlEl.download = photo.name || 'logbook-photo.jpg';
       dlEl.classList.remove('hidden');
       return;
     }
 
-    badgeEl.textContent = '🔒 正在從你的私人 Google Drive 載入高清原圖…';
+    // 預設先顯示輕量縮圖，由用戶按「✨ 載入高清原圖」決定是否下載原圖
+    const thumbUrl = state.photoDataMap[photo.thumbId];
+    if (thumbUrl) {
+      imgEl.src = thumbUrl;
+    }
+    badgeEl.textContent = '目前顯示快速縮圖';
+    loadHdBtn.classList.remove('hidden');
+    dlEl.classList.add('hidden');
+  }
+
+  async function loadCurrentLightboxFullPhoto() {
+    const entry = state.lightboxEntry;
+    if (!entry) return;
+    const photo = entry.photos[state.lightboxIndex];
+    if (!photo || !photo.fullId) return;
+
+    const entryIdSnap = entry.id;
+    const idxSnap = state.lightboxIndex;
+
+    showLoading('正在載入高清原圖…', '🔒 正從你的私人 Google Drive 安全讀取原圖');
     try {
       const res = await apiPost('get_full_photo', { fileId: photo.fullId });
-      if (!state.lightboxEntry || state.lightboxEntry.id !== currentEntrySnapshot || state.lightboxIndex !== currentIdxSnapshot) {
-        return; // User switched photo or closed lightbox
+      hideLoading();
+
+      if (!res.ok || !res.dataUrl) {
+        showToast(res.message || '無法讀取高清原圖');
+        return;
       }
-      if (res.ok && res.dataUrl) {
-        state.photoDataMap[photo.fullId] = res.dataUrl;
-        if (window.PhotoCache) {
-          window.PhotoCache.set(photo.fullId, res.dataUrl);
-        }
-        imgEl.src = res.dataUrl;
-        const sizeMb = res.size ? ' (' + (res.size / (1024 * 1024)).toFixed(2) + ' MB)' : '';
-        badgeEl.textContent = '🔒 私人高清原圖' + sizeMb;
-        dlEl.href = res.dataUrl;
-        dlEl.download = res.name || photo.name || 'logbook-photo.jpg';
-        dlEl.classList.remove('hidden');
-      } else {
-        badgeEl.textContent = '暫時顯示縮圖（無法讀取原圖）';
+
+      state.photoDataMap[photo.fullId] = res.dataUrl;
+      if (window.PhotoCache) {
+        window.PhotoCache.set(photo.fullId, res.dataUrl);
       }
+
+      if (!state.lightboxEntry || state.lightboxEntry.id !== entryIdSnap || state.lightboxIndex !== idxSnap) {
+        return;
+      }
+
+      $('lightbox-img').src = res.dataUrl;
+      const sizeMb = res.size ? ' (' + (res.size / (1024 * 1024)).toFixed(2) + ' MB)' : '';
+      $('lightbox-hd-badge').textContent = '🔒 私人高清原圖' + sizeMb;
+      $('lightbox-load-hd-btn').classList.add('hidden');
+      const dlEl = $('lightbox-download');
+      dlEl.href = res.dataUrl;
+      dlEl.download = res.name || photo.name || 'logbook-photo.jpg';
+      dlEl.classList.remove('hidden');
     } catch (err) {
-      badgeEl.textContent = '暫時顯示縮圖';
+      hideLoading();
+      showToast('載入高清原圖失敗：' + err.message);
     }
   }
 
@@ -750,20 +1104,19 @@
   }
 
   /* ==========================================================================
-   * Composer Modal (Create / Edit + Sequential Private Photo Upload)
+   * Composer Modal (#1 Publish Loading Pop-up + #3 Fixed Date Layout)
    * ======================================================================== */
 
   function openComposer(entryId) {
     state.editingId = entryId;
     state.draftNewFiles = [];
-    $('upload-progress-box').classList.add('hidden');
     $('composer-submit-btn').disabled = false;
 
     if (entryId) {
       const entry = state.entries.find(function (e) { return e.id === entryId; });
       if (!entry) return;
       $('composer-heading').textContent = '編輯生活紀錄';
-      $('composer-submit-btn').textContent = '儲存修改';
+      $('composer-submit-btn').textContent = '儲存';
       $('composer-date').value = entry.date;
       $('composer-location').value = entry.location || '';
       $('composer-title').value = entry.title || '';
@@ -918,20 +1271,26 @@
 
     state.isSubmitting = true;
     $('composer-submit-btn').disabled = true;
-    const progressBox = $('upload-progress-box');
-    const progressText = $('upload-progress-text');
-    const progressFill = $('upload-progress-fill');
-    progressBox.classList.remove('hidden');
+    const isEdit = Boolean(state.editingId);
+    const totalNew = state.draftNewFiles.length;
+
+    showLoading(
+      isEdit ? '正在儲存修改…' : '正在發佈回憶…',
+      totalNew > 0 ? '準備處理 ' + totalNew + ' 張相片' : '正在寫入私人 Google Sheet…',
+      totalNew > 0 ? 8 : 50
+    );
 
     try {
       const uploadedPhotos = state.draftExistingPhotos.slice();
-      const totalNew = state.draftNewFiles.length;
 
-      // 逐張處理並私人上傳至 Google Drive，避免單次請求過大
       for (let i = 0; i < totalNew; i++) {
         const item = state.draftNewFiles[i];
-        progressText.textContent = '正在處理並私人上傳第 ' + (i + 1) + ' / ' + totalNew + ' 張相片…';
-        progressFill.style.width = Math.round(((i + 0.35) / (totalNew + 1)) * 100) + '%';
+        const pctStart = Math.round(((i + 0.3) / (totalNew + 1)) * 100);
+        showLoading(
+          isEdit ? '正在儲存修改…' : '正在發佈回憶…',
+          '正在私人上傳第 ' + (i + 1) + ' / ' + totalNew + ' 張相片至 Google Drive…',
+          pctStart
+        );
 
         const prepared = await window.ImageUtils.preparePhotoForUpload(item.file, qualityMode);
         const uploadRes = await apiPost('upload_photo', {
@@ -947,17 +1306,23 @@
 
         uploadedPhotos.push(uploadRes.photo);
 
-        // 即時將縮圖放入本地快取，發佈後免重新下載秒開
         state.photoDataMap[uploadRes.photo.thumbId] = prepared.thumbDataUrl;
         if (window.PhotoCache) {
           window.PhotoCache.set(uploadRes.photo.thumbId, prepared.thumbDataUrl);
         }
 
-        progressFill.style.width = Math.round(((i + 1) / (totalNew + 1)) * 100) + '%';
+        showLoading(
+          isEdit ? '正在儲存修改…' : '正在發佈回憶…',
+          '已完成上傳第 ' + (i + 1) + ' / ' + totalNew + ' 張相片',
+          Math.round(((i + 1) / (totalNew + 1)) * 100)
+        );
       }
 
-      progressText.textContent = '正在寫入私人 Google Sheet…';
-      progressFill.style.width = '92%';
+      showLoading(
+        isEdit ? '正在儲存修改…' : '正在發佈回憶…',
+        '正在寫入私人 Google Sheet…',
+        92
+      );
 
       const payload = {
         date: date,
@@ -981,8 +1346,6 @@
         throw new Error(saveRes.message || '儲存紀錄失敗');
       }
 
-      progressFill.style.width = '100%';
-
       if (state.editingId) {
         const idx = state.entries.findIndex(function (e) { return e.id === state.editingId; });
         if (idx !== -1) state.entries[idx] = saveRes.entry;
@@ -999,19 +1362,20 @@
       state.draftNewFiles.forEach(function (f) { URL.revokeObjectURL(f.previewUrl); });
       state.draftNewFiles = [];
       state.isSubmitting = false;
+      hideLoading();
       closeComposer();
       renderAll();
-      showToast(state.editingId ? '已儲存修改 ✨' : '已發佈並同步至 Google Sheet 💕');
+      showToast(isEdit ? '已儲存修改 ✨' : '已發佈並同步至 Google Sheet 💕');
     } catch (err) {
       state.isSubmitting = false;
       $('composer-submit-btn').disabled = false;
-      progressBox.classList.add('hidden');
+      hideLoading();
       showToast('發佈失敗：' + err.message);
     }
   }
 
   /* ==========================================================================
-   * Like & Soft-Delete Actions
+   * Like & Soft-Delete (Move to Trash)
    * ======================================================================== */
 
   async function toggleLike(entryId) {
@@ -1036,20 +1400,27 @@
     }
   }
 
-  async function confirmDeleteEntry(entryId) {
-    if (!window.confirm('確定要刪除呢篇回憶嗎？（系統會保留於 Google Sheet 作為軟刪除備份，日後仍可救回）')) {
+  async function confirmSoftDeleteEntry(entryId) {
+    if (!window.confirm('確定要將呢篇回憶移入垃圾桶嗎？（之後可於「垃圾桶」分頁還原或永久刪除）')) {
       return;
     }
+    showLoading('正在移入垃圾桶…', '更新 Google Sheet 狀態中');
     try {
       const res = await apiPost('delete_entry', { id: entryId });
+      hideLoading();
       if (!res.ok) {
-        showToast(res.message || '刪除失敗');
+        showToast(res.message || '移入垃圾桶失敗');
         return;
       }
+      const target = state.entries.find(function (e) { return e.id === entryId; });
       state.entries = state.entries.filter(function (e) { return e.id !== entryId; });
+      if (target) {
+        state.trash.unshift(target);
+      }
       renderAll();
-      showToast('已隱藏該篇紀錄（Google Sheet 仍保留備份）');
+      showToast('已移入垃圾桶，可隨時還原或永久刪除');
     } catch (err) {
+      hideLoading();
       showToast('刪除失敗：' + err.message);
     }
   }

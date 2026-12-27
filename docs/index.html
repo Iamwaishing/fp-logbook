@@ -2,7 +2,7 @@
 <html lang="zh-HK">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <meta name="theme-color" content="#FFF7F9" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
@@ -51,17 +51,16 @@
   </section>
 
   <!-- =================================================================== -->
-  <!-- MAIN APP VIEW (Timeline & Gallery)                                  -->
+  <!-- MAIN APP VIEW (Timeline / Gallery / Trash / Settings)               -->
   <!-- =================================================================== -->
   <div id="app-view" class="app-container hidden">
     <header class="app-header">
       <div class="header-top">
-        <div>
+        <div class="brand-block">
           <div class="brand-row">
             <h1 id="header-couple-title" class="brand-title">Our Log Book</h1>
             <span id="header-days-pill" class="days-pill hidden"></span>
           </div>
-          <div class="brand-sub">Our Daily Log Book</div>
         </div>
 
         <div class="header-actions">
@@ -69,29 +68,28 @@
             <span id="header-user-dot" class="user-dot"></span>
             <span id="header-user-name"></span>
           </div>
-          <button id="refresh-btn" class="icon-text-btn" title="重新同步">↻</button>
-          <button id="logout-btn" class="icon-text-btn">登出</button>
+          <button id="toggle-search-btn" class="icon-btn" type="button" title="搜尋回憶" aria-label="搜尋">🔍</button>
+          <button id="refresh-btn" class="icon-btn" type="button" title="重新同步" aria-label="重新同步">↻</button>
         </div>
       </div>
 
-      <div class="header-nav-row">
-        <nav class="nav-tabs" aria-label="主導覽">
-          <button id="tab-timeline" class="nav-tab active" type="button">時間軸</button>
-          <button id="tab-gallery" class="nav-tab" type="button">相簿牆</button>
-        </nav>
-
-        <div class="nav-tools">
-          <button id="toggle-search-btn" class="icon-text-btn" type="button">🔍 搜尋</button>
-        </div>
-      </div>
+      <nav class="nav-tabs" aria-label="主導覽">
+        <button id="tab-timeline" class="nav-tab active" type="button">時間軸</button>
+        <button id="tab-gallery" class="nav-tab" type="button">相簿牆</button>
+        <button id="tab-trash" class="nav-tab" type="button">
+          <span>垃圾桶</span>
+          <span id="trash-badge" class="nav-badge hidden">0</span>
+        </button>
+        <button id="tab-settings" class="nav-tab" type="button">設定</button>
+      </nav>
 
       <div id="search-drawer" class="search-drawer hidden">
-        <input id="search-input" class="search-input" type="search" placeholder="搜尋標題、內容、地點或 #標籤…" />
+        <input id="search-input" class="field-input" type="search" placeholder="搜尋標題、內容、地點或 #標籤…" />
         <div id="tag-chip-strip" class="chip-strip"></div>
       </div>
     </header>
 
-    <!-- Timeline Panel -->
+    <!-- Panel 1: Timeline -->
     <main id="panel-timeline" class="main-content">
       <div class="filter-bar">
         <div id="author-filter-pills" class="author-pills"></div>
@@ -100,18 +98,103 @@
       <div id="timeline-list" class="timeline-list"></div>
     </main>
 
-    <!-- Gallery Panel -->
+    <!-- Panel 2: Gallery -->
     <main id="panel-gallery" class="main-content hidden">
       <div class="filter-bar">
-        <span class="count-label">點擊相片放大睇高清原圖</span>
+        <span class="count-label">點擊相片放大（可自選載入高清原圖）</span>
         <span id="gallery-count-label" class="count-label"></span>
       </div>
       <div id="gallery-container"></div>
     </main>
 
+    <!-- Panel 3: Trash -->
+    <main id="panel-trash" class="main-content hidden">
+      <div class="filter-bar">
+        <span id="trash-count-label" class="count-label"></span>
+        <button id="empty-trash-btn" class="btn-sm btn-danger-outline hidden" type="button">🗑 清空垃圾桶</button>
+      </div>
+      <div class="info-banner">
+        移入垃圾桶嘅紀錄仍可隨時「還原」；按「永久刪除」會真正剷除 Google Sheet 紀錄並將對應雲端相片移入 Google Drive 垃圾桶。
+      </div>
+      <div id="trash-list" class="trash-list"></div>
+    </main>
+
+    <!-- Panel 4: Settings -->
+    <main id="panel-settings" class="main-content hidden">
+      <div class="settings-stack">
+        <!-- Card 1: Google Sheet Config -->
+        <section class="settings-card">
+          <div class="settings-card-head">
+            <h2 class="settings-card-title">💕 情侶設定（同步至 Google Sheet）</h2>
+            <p class="settings-card-desc">修改後會直接寫入 Google Sheet 的 Config 分頁，兩個人下次打開都會同步更新。</p>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="settings-title">Log Book 標題</label>
+            <input id="settings-title" class="field-input" type="text" maxlength="60" placeholder="例如：Alex &amp; Chloe" />
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="settings-anniversary">在一起日期（自動計算第 N 天）</label>
+            <input id="settings-anniversary" class="field-input date-input" type="date" />
+          </div>
+
+          <div class="member-config-box">
+            <div class="member-config-head">
+              <span class="member-label">成員 1</span>
+              <span id="settings-u1-email" class="member-email"></span>
+            </div>
+            <div class="member-edit-row">
+              <input id="settings-u1-name" class="field-input" type="text" maxlength="24" placeholder="暱稱" />
+              <label class="color-picker-wrap" title="自訂代表色">
+                <input id="settings-u1-color" class="color-input" type="color" value="#E57C98" />
+                <span id="settings-u1-swatch" class="color-swatch-preview"></span>
+              </label>
+            </div>
+            <div class="preset-colors" data-target-color="settings-u1-color"></div>
+          </div>
+
+          <div class="member-config-box">
+            <div class="member-config-head">
+              <span class="member-label">成員 2</span>
+              <span id="settings-u2-email" class="member-email"></span>
+            </div>
+            <div class="member-edit-row">
+              <input id="settings-u2-name" class="field-input" type="text" maxlength="24" placeholder="暱稱" />
+              <label class="color-picker-wrap" title="自訂代表色">
+                <input id="settings-u2-color" class="color-input" type="color" value="#9E88DC" />
+                <span id="settings-u2-swatch" class="color-swatch-preview"></span>
+              </label>
+            </div>
+            <div class="preset-colors" data-target-color="settings-u2-color"></div>
+          </div>
+
+          <button id="settings-save-btn" class="btn-lg btn-primary" type="button">儲存設定至 Google Sheet</button>
+        </section>
+
+        <!-- Card 2: Local Photo Cache -->
+        <section class="settings-card">
+          <div class="settings-card-head">
+            <h2 class="settings-card-title">🧹 本機相片快取</h2>
+            <p id="settings-cache-desc" class="settings-card-desc">正在計算快取數量…</p>
+          </div>
+          <button id="clear-cache-btn" class="btn-lg btn-secondary" type="button">清除本機相片快取</button>
+        </section>
+
+        <!-- Card 3: Account & Logout -->
+        <section class="settings-card">
+          <div class="settings-card-head">
+            <h2 class="settings-card-title">🔒 帳號與私隱</h2>
+            <p id="settings-account-desc" class="settings-card-desc"></p>
+          </div>
+          <button id="logout-btn" class="btn-lg btn-danger-soft" type="button">登出並清空本機私密快取</button>
+        </section>
+      </div>
+    </main>
+
     <!-- Floating New Entry Button -->
     <button id="fab-new-entry" class="fab" type="button">
-      <span>＋</span>
+      <span class="fab-plus">＋</span>
       <span>記錄新回憶</span>
     </button>
   </div>
@@ -122,19 +205,12 @@
   <div id="composer-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="composer-sheet">
       <div class="composer-header">
-        <button id="composer-cancel-btn" class="icon-text-btn" type="button">取消</button>
+        <button id="composer-cancel-btn" class="btn-sm btn-ghost" type="button">取消</button>
         <div id="composer-heading" class="composer-title">新增生活紀錄</div>
-        <button id="composer-submit-btn" class="btn-primary-pill" type="button">發佈</button>
+        <button id="composer-submit-btn" class="btn-sm btn-primary" type="button">發佈</button>
       </div>
 
       <div class="composer-body">
-        <div id="upload-progress-box" class="upload-progress-box hidden">
-          <div id="upload-progress-text">正在準備上傳…</div>
-          <div class="progress-track">
-            <div id="upload-progress-fill" class="progress-fill"></div>
-          </div>
-        </div>
-
         <!-- Photo Picker -->
         <div class="field-group">
           <div class="field-label">
@@ -146,20 +222,20 @@
             <span>📷 點擊從相簿選取相片（可一次選多張）</span>
             <input id="composer-file-input" type="file" accept="image/*" multiple class="hidden" />
           </label>
-          <div class="quality-toggle-row">
-            <span>儲存畫質（存入你 5TB Drive）</span>
-            <select id="photo-quality-select" class="quality-select">
+          <div class="quality-box">
+            <label class="field-label" for="photo-quality-select">儲存畫質（存入你的 5TB Drive）</label>
+            <select id="photo-quality-select" class="field-input select-input">
               <option value="hd">高清大圖 2400px（推薦，上傳快）</option>
               <option value="original">原圖直傳（≤12MB 原汁原味）</option>
             </select>
           </div>
         </div>
 
-        <!-- Date & Location -->
-        <div class="two-col">
+        <!-- Date & Location (Cleanly stacked on mobile, 2-col on wider screens) -->
+        <div class="form-row-responsive">
           <div class="field-group">
             <label class="field-label" for="composer-date">日期</label>
-            <input id="composer-date" class="field-input" type="date" />
+            <input id="composer-date" class="field-input date-input" type="date" />
           </div>
           <div class="field-group">
             <label class="field-label" for="composer-location">地點（選填）</label>
@@ -202,23 +278,40 @@
   </div>
 
   <!-- =================================================================== -->
-  <!-- LIGHTBOX FULL-SCREEN VIEWER                                         -->
+  <!-- LIGHTBOX FULL-SCREEN VIEWER (Thumb first + Manual HD Original btn)  -->
   <!-- =================================================================== -->
   <div id="lightbox-modal" class="lightbox hidden" role="dialog" aria-modal="true">
     <div class="lightbox-top">
-      <div id="lightbox-meta"></div>
-      <div class="lightbox-top-actions">
-        <a id="lightbox-download" class="lightbox-btn hidden" download="photo.jpg">⬇ 儲存原圖</a>
-        <button id="lightbox-close-btn" class="lightbox-btn" type="button">✕ 關閉</button>
-      </div>
+      <div id="lightbox-meta" class="lightbox-meta"></div>
+      <button id="lightbox-close-btn" class="btn-sm btn-lightbox" type="button">✕ 關閉</button>
     </div>
+
     <div class="lightbox-stage">
       <img id="lightbox-img" alt="相片大圖" />
       <div id="lightbox-hd-badge" class="lightbox-hd-badge"></div>
     </div>
+
     <div class="lightbox-bottom">
       <div id="lightbox-caption" class="lightbox-caption"></div>
+      <div class="lightbox-controls">
+        <button id="lightbox-load-hd-btn" class="btn-md btn-primary hidden" type="button">✨ 載入高清原圖</button>
+        <a id="lightbox-download" class="btn-md btn-lightbox hidden" download="photo.jpg">⬇ 儲存原圖</a>
+      </div>
       <div id="lightbox-nav" class="lightbox-nav"></div>
+    </div>
+  </div>
+
+  <!-- =================================================================== -->
+  <!-- GLOBAL LOADING POP-UP OVERLAY                                       -->
+  <!-- =================================================================== -->
+  <div id="loading-overlay" class="loading-overlay hidden" role="status" aria-live="polite">
+    <div class="loading-popup">
+      <div class="loading-spinner"></div>
+      <div id="loading-title" class="loading-title">處理中…</div>
+      <div id="loading-subtitle" class="loading-subtitle"></div>
+      <div id="loading-progress-wrap" class="progress-track hidden">
+        <div id="loading-progress-fill" class="progress-fill"></div>
+      </div>
     </div>
   </div>
 
