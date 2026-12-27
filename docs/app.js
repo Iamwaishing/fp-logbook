@@ -4,6 +4,7 @@
  * ============================================================================
  */
 (function () {
+  const APP_VERSION = '2.1.0';
   const SESSION_KEY = 'couple_logbook_session_v1';
   const DRAFT_KEY = 'couple_logbook_draft_v1';
   const MOODS = ['🥰', '✨', '😋', '☕', '🌿', '🎉', '😴', '🥹'];
@@ -24,6 +25,11 @@
     searchQuery: '',
     photoDataMap: {},
     inFlightIds: new Set(),
+    // Scroll lock & update checker
+    isScrollLocked: false,
+    scrollLockY: 0,
+    latestVersionInfo: null,
+    lastUpdateCheckAt: 0,
     // Composer
     editingId: null,
     draftMood: '🥰',
@@ -42,11 +48,16 @@
    * ======================================================================== */
 
   function init() {
+    cleanCacheBustUrlParams();
     $('login-brand-title').textContent = cfg.FALLBACK_TITLE || 'Our Log Book';
+    $('settings-version-pill').textContent = 'v' + APP_VERSION;
     preventPinchZoom();
     bindEvents();
     renderMoodPicker();
     renderPresetColors();
+
+    // 啟動時自動無快取偵測網站有冇新版本
+    checkForWebUpdate(false);
 
     if (!isConfigured()) {
       $('setup-notice').classList.remove('hidden');
@@ -55,6 +66,17 @@
 
     initGoogleSignInButton();
     tryRestoreSession();
+  }
+
+  function cleanCacheBustUrlParams() {
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has('v') || url.searchParams.has('t')) {
+        url.searchParams.delete('v');
+        url.searchParams.delete('t');
+        window.history.replaceState({}, document.title, url.pathname + url.hash);
+      }
+    } catch (e) {}
   }
 
   function preventPinchZoom() {
@@ -93,7 +115,25 @@
     $('empty-trash-btn').addEventListener('click', confirmEmptyTrash);
     $('settings-save-btn').addEventListener('click', saveSettingsConfig);
     $('clear-cache-btn').addEventListener('click', clearLocalPhotoCache);
+    $('check-update-btn').addEventListener('click', function () { checkForWebUpdate(true); });
+    $('apply-update-btn').addEventListener('click', applyWebUpdate);
+    $('update-banner-btn').addEventListener('click', applyWebUpdate);
+    $('update-banner-close').addEventListener('click', function () {
+      $('update-banner').classList.add('hidden');
+    });
     $('logout-btn').addEventListener('click', logout);
+
+    // 由背景切回前景時自動檢查有冇新版本（每 5 分鐘最多一次）
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'visible' && Date.now() - state.lastUpdateCheckAt > 5 * 60 * 1000) {
+        checkForWebUpdate(false);
+      }
+    });
+
+    // Loading 期間徹底禁止觸控滑動背景畫面（特別針對 iOS Safari）
+    $('loading-overlay').addEventListener('touchmove', function (e) {
+      e.preventDefault();
+    }, { passive: false });
 
     ['settings-u1-color', 'settings-u2-color'].forEach(function (id) {
       $(id).addEventListener('input', syncColorSwatches);
@@ -131,8 +171,24 @@
   }
 
   /* ==========================================================================
-   * Global Loading Pop-up Overlay (#1 & #9)
+   * Global Loading Pop-up Overlay (with iOS Background Scroll Lock)
    * ======================================================================== */
+
+  function lockBackgroundScroll() {
+    if (state.isScrollLocked) return;
+    state.scrollLockY = window.scrollY || window.pageYOffset || 0;
+    document.body.style.top = '-' + state.scrollLockY + 'px';
+    document.body.classList.add('scroll-locked');
+    state.isScrollLocked = true;
+  }
+
+  function unlockBackgroundScroll() {
+    if (!state.isScrollLocked) return;
+    document.body.classList.remove('scroll-locked');
+    document.body.style.top = '';
+    window.scrollTo(0, state.scrollLockY);
+    state.isScrollLocked = false;
+  }
 
   function showLoading(title, subtitle, progressPercent) {
     $('loading-title').textContent = title || '處理中…';
@@ -146,11 +202,90 @@
       wrap.classList.add('hidden');
       fill.style.width = '0%';
     }
+    lockBackgroundScroll();
     $('loading-overlay').classList.remove('hidden');
   }
 
   function hideLoading() {
     $('loading-overlay').classList.add('hidden');
+    unlockBackgroundScroll();
+  }
+
+  /* ==========================================================================
+   * Website Version & Update Checker (docs/version.json)
+   * ======================================================================== */
+
+  function isNewerVersion(remoteVer, localVer) {
+    const r = String(remoteVer || '').replace(/^v/i, '').split('.').map(function (n) { return parseInt(n, 10) || 0; });
+    const l = String(localVer || '').replace(/^v/i, '').split('.').map(function (n) { return parseInt(n, 10) || 0; });
+    const len = Math.max(r.length, l.length);
+    for (let i = 0; i < len; i++) {
+      const rv = r[i] || 0;
+      const lv = l[i] || 0;
+      if (rv > lv) return true;
+      if (rv < lv) return false;
+    }
+    return false;
+  }
+
+  async function checkForWebUpdate(isManual) {
+    state.lastUpdateCheckAt = Date.now();
+    const statusEl = $('settings-version-status');
+    const checkBtn = $('check-update-btn');
+    const applyBtn = $('apply-update-btn');
+
+    if (isManual) {
+      checkBtn.disabled = true;
+      statusEl.textContent = '正在檢查網站是否有新版本…';
+    }
+
+    try {
+      const res = await fetch('./version.json?t=' + Date.now(), { cache: 'no-store' });
+      if (!res.ok) throw new Error('無法讀取版本資訊');
+      const info = await res.json();
+      const remoteVer = String(info.version || '').trim();
+
+      if (remoteVer && isNewerVersion(remoteVer, APP_VERSION)) {
+        state.latestVersionInfo = info;
+        $('update-banner-version').textContent = 'v' + remoteVer;
+        $('update-banner').classList.remove('hidden');
+
+        const notes = info.notes ? '（' + info.notes + '）' : '';
+        statusEl.textContent = '✨ 發現新版本 v' + remoteVer + notes;
+        applyBtn.textContent = '✨ 立即套用 v' + remoteVer;
+        applyBtn.classList.remove('hidden');
+        if (isManual) showToast('發現網站新版本 v' + remoteVer + ' ✨');
+      } else {
+        state.latestVersionInfo = null;
+        $('update-banner').classList.add('hidden');
+        applyBtn.classList.add('hidden');
+        statusEl.textContent = '✅ 目前已經係最新版本（v' + APP_VERSION + '）。';
+        if (isManual) showToast('目前已經係最新版本（v' + APP_VERSION + '）');
+      }
+    } catch (err) {
+      if (isManual) {
+        statusEl.textContent = '暫時未能連線檢查更新，請稍後再試。';
+        showToast('檢查更新失敗，請檢查網絡連線');
+      }
+    } finally {
+      if (isManual) {
+        checkBtn.disabled = false;
+      }
+    }
+  }
+
+  async function applyWebUpdate() {
+    const nextVer = (state.latestVersionInfo && state.latestVersionInfo.version) || String(Date.now());
+    showLoading('正在更新網站…', '正在載入最新版本 v' + nextVer);
+    try {
+      if ('caches' in window && window.caches) {
+        const keys = await window.caches.keys();
+        await Promise.all(keys.map(function (k) { return window.caches.delete(k); }));
+      }
+    } catch (e) {}
+
+    const base = window.location.origin + window.location.pathname;
+    window.location.replace(base + '?v=' + encodeURIComponent(nextVer) + '&t=' + Date.now());
   }
 
   /* ==========================================================================
@@ -354,7 +489,10 @@
 
     if (state.user) {
       $('header-user-name').textContent = state.user.name || state.user.email;
-      $('header-user-dot').style.backgroundColor = state.user.color || '#E57C98';
+      const pill = $('header-user-pill');
+      const color = state.user.color || '#E57C98';
+      pill.style.borderColor = color;
+      pill.style.color = color;
     }
 
     renderTrashBadge();
