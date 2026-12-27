@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="zh-HK">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#FFF7F9" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="Log Book" />
+  <title>Our Log Book</title>
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link rel="apple-touch-icon" href="./icon.svg" />
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="stylesheet" href="./styles.css" />
+  <!-- Google Identity Services (Official Google Sign-In) -->
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
+</head>
+<body>
+  <!-- =================================================================== -->
+  <!-- LOGIN GATE (100% Private Google Whitelist)                          -->
+  <!-- =================================================================== -->
+  <section id="login-view" class="login-page">
+    <div class="login-card-wrap">
+      <div class="login-kicker">
+        <span class="kicker-dot"></span>
+        <span>Private Archive</span>
+      </div>
+      <h1 id="login-brand-title" class="login-title">Our Log Book</h1>
+      <p class="login-subtitle">
+        只屬於我們兩個人的私人生活紀錄簿。<br />
+        文字同步至私人 Google Sheet，相片全私人存於 Google Drive。
+      </p>
+
+      <div class="login-box">
+        <div class="login-box-label">Google 帳號白名單登入</div>
+        <p class="login-box-hint">
+          僅限已授權的 2 個 Gmail 地址存取，登入後會記住狀態 30 日並自動識別紀錄者。
+        </p>
+
+        <div id="google-signin-button" class="google-btn-slot"></div>
+        <div id="login-status" class="login-status hidden"></div>
+        <div id="setup-notice" class="setup-notice hidden">
+          <strong>⚙️ 尚未填入設定檔</strong><br />
+          請先依照 <code>SETUP_GUIDE.md</code>，打開 <code>docs/config.js</code> 填入你的
+          <code>GAS_API_URL</code> 與 <code>GOOGLE_CLIENT_ID</code> 後重新整理。
+        </div>
+      </div>
+    </div>
+
+    <div class="login-footer">🔒 100% 私人空間 · 優化版模式二保護中</div>
+  </section>
+
+  <!-- =================================================================== -->
+  <!-- MAIN APP VIEW (Timeline & Gallery)                                  -->
+  <!-- =================================================================== -->
+  <div id="app-view" class="app-container hidden">
+    <header class="app-header">
+      <div class="header-top">
+        <div>
+          <div class="brand-row">
+            <h1 id="header-couple-title" class="brand-title">Our Log Book</h1>
+            <span id="header-days-pill" class="days-pill hidden"></span>
+          </div>
+          <div class="brand-sub">Our Daily Log Book</div>
+        </div>
+
+        <div class="header-actions">
+          <div class="user-pill">
+            <span id="header-user-dot" class="user-dot"></span>
+            <span id="header-user-name"></span>
+          </div>
+          <button id="refresh-btn" class="icon-text-btn" title="重新同步">↻</button>
+          <button id="logout-btn" class="icon-text-btn">登出</button>
+        </div>
+      </div>
+
+      <div class="header-nav-row">
+        <nav class="nav-tabs" aria-label="主導覽">
+          <button id="tab-timeline" class="nav-tab active" type="button">時間軸</button>
+          <button id="tab-gallery" class="nav-tab" type="button">相簿牆</button>
+        </nav>
+
+        <div class="nav-tools">
+          <button id="toggle-search-btn" class="icon-text-btn" type="button">🔍 搜尋</button>
+        </div>
+      </div>
+
+      <div id="search-drawer" class="search-drawer hidden">
+        <input id="search-input" class="search-input" type="search" placeholder="搜尋標題、內容、地點或 #標籤…" />
+        <div id="tag-chip-strip" class="chip-strip"></div>
+      </div>
+    </header>
+
+    <!-- Timeline Panel -->
+    <main id="panel-timeline" class="main-content">
+      <div class="filter-bar">
+        <div id="author-filter-pills" class="author-pills"></div>
+        <span id="entry-count-label" class="count-label"></span>
+      </div>
+      <div id="timeline-list" class="timeline-list"></div>
+    </main>
+
+    <!-- Gallery Panel -->
+    <main id="panel-gallery" class="main-content hidden">
+      <div class="filter-bar">
+        <span class="count-label">點擊相片放大睇高清原圖</span>
+        <span id="gallery-count-label" class="count-label"></span>
+      </div>
+      <div id="gallery-container"></div>
+    </main>
+
+    <!-- Floating New Entry Button -->
+    <button id="fab-new-entry" class="fab" type="button">
+      <span>＋</span>
+      <span>記錄新回憶</span>
+    </button>
+  </div>
+
+  <!-- =================================================================== -->
+  <!-- COMPOSER MODAL (Create / Edit Entry)                                -->
+  <!-- =================================================================== -->
+  <div id="composer-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="composer-sheet">
+      <div class="composer-header">
+        <button id="composer-cancel-btn" class="icon-text-btn" type="button">取消</button>
+        <div id="composer-heading" class="composer-title">新增生活紀錄</div>
+        <button id="composer-submit-btn" class="btn-primary-pill" type="button">發佈</button>
+      </div>
+
+      <div class="composer-body">
+        <div id="upload-progress-box" class="upload-progress-box hidden">
+          <div id="upload-progress-text">正在準備上傳…</div>
+          <div class="progress-track">
+            <div id="upload-progress-fill" class="progress-fill"></div>
+          </div>
+        </div>
+
+        <!-- Photo Picker -->
+        <div class="field-group">
+          <div class="field-label">
+            <span>相片（100% 私人存入你的 Google Drive）</span>
+            <span id="composer-photo-count"></span>
+          </div>
+          <div id="composer-preview-strip" class="preview-strip"></div>
+          <label class="upload-dropzone">
+            <span>📷 點擊從相簿選取相片（可一次選多張）</span>
+            <input id="composer-file-input" type="file" accept="image/*" multiple class="hidden" />
+          </label>
+          <div class="quality-toggle-row">
+            <span>儲存畫質（存入你 5TB Drive）</span>
+            <select id="photo-quality-select" class="quality-select">
+              <option value="hd">高清大圖 2400px（推薦，上傳快）</option>
+              <option value="original">原圖直傳（≤12MB 原汁原味）</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- Date & Location -->
+        <div class="two-col">
+          <div class="field-group">
+            <label class="field-label" for="composer-date">日期</label>
+            <input id="composer-date" class="field-input" type="date" />
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="composer-location">地點（選填）</label>
+            <input id="composer-location" class="field-input" type="text" placeholder="例如：尖沙咀海旁" />
+          </div>
+        </div>
+
+        <!-- Title -->
+        <div class="field-group">
+          <label class="field-label" for="composer-title">標題（選填）</label>
+          <input id="composer-title" class="field-input" type="text" placeholder="今日有咩值得記低？" />
+        </div>
+
+        <!-- Content -->
+        <div class="field-group">
+          <label class="field-label" for="composer-content">文字內容</label>
+          <textarea id="composer-content" class="field-textarea" placeholder="寫低當刻嘅心情同小細節…"></textarea>
+        </div>
+
+        <!-- Mood -->
+        <div class="field-group">
+          <span class="field-label">心情</span>
+          <div id="composer-mood-row" class="mood-row"></div>
+        </div>
+
+        <!-- Tags -->
+        <div class="field-group">
+          <label class="field-label" for="composer-tags">標籤（逗號分隔）</label>
+          <input id="composer-tags" class="field-input" type="text" placeholder="拍拖, 美食, 日常" />
+          <div class="quick-tags">
+            <button type="button" class="quick-tag-btn" data-tag="拍拖">+ 拍拖</button>
+            <button type="button" class="quick-tag-btn" data-tag="美食">+ 美食</button>
+            <button type="button" class="quick-tag-btn" data-tag="旅行">+ 旅行</button>
+            <button type="button" class="quick-tag-btn" data-tag="日常">+ 日常</button>
+            <button type="button" class="quick-tag-btn" data-tag="紀念日">+ 紀念日</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- =================================================================== -->
+  <!-- LIGHTBOX FULL-SCREEN VIEWER                                         -->
+  <!-- =================================================================== -->
+  <div id="lightbox-modal" class="lightbox hidden" role="dialog" aria-modal="true">
+    <div class="lightbox-top">
+      <div id="lightbox-meta"></div>
+      <div class="lightbox-top-actions">
+        <a id="lightbox-download" class="lightbox-btn hidden" download="photo.jpg">⬇ 儲存原圖</a>
+        <button id="lightbox-close-btn" class="lightbox-btn" type="button">✕ 關閉</button>
+      </div>
+    </div>
+    <div class="lightbox-stage">
+      <img id="lightbox-img" alt="相片大圖" />
+      <div id="lightbox-hd-badge" class="lightbox-hd-badge"></div>
+    </div>
+    <div class="lightbox-bottom">
+      <div id="lightbox-caption" class="lightbox-caption"></div>
+      <div id="lightbox-nav" class="lightbox-nav"></div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div id="toast" class="toast hidden"></div>
+
+  <!-- Scripts -->
+  <script src="./config.js"></script>
+  <script src="./cache.js"></script>
+  <script src="./image-utils.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>
