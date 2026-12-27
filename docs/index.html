@@ -11,13 +11,13 @@
   <link rel="icon" type="image/svg+xml" href="./icon.svg" />
   <link rel="apple-touch-icon" href="./icon.svg" />
   <link rel="manifest" href="./manifest.json" />
-  <link rel="stylesheet" href="./styles.css?v=2.1.0" />
+  <link rel="stylesheet" href="./styles.css?v=2.1.1" />
   <!-- Google Identity Services (Official Google Sign-In) -->
   <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
   <!-- =================================================================== -->
-  <!-- LOGIN GATE (100% Private Google Whitelist)                          -->
+  <!-- LOGIN GATE                                                          -->
   <!-- =================================================================== -->
   <section id="login-view" class="login-page">
     <div class="login-card-wrap">
@@ -26,16 +26,9 @@
         <span>Private Archive</span>
       </div>
       <h1 id="login-brand-title" class="login-title">Our Log Book</h1>
-      <p class="login-subtitle">
-        只屬於我們兩個人的私人生活紀錄簿。<br />
-        文字同步至私人 Google Sheet，相片全私人存於 Google Drive。
-      </p>
 
       <div class="login-box">
-        <div class="login-box-label">Google 帳號白名單登入</div>
-        <p class="login-box-hint">
-          僅限已授權的 2 個 Gmail 地址存取，登入後會記住狀態 30 日並自動識別紀錄者。
-        </p>
+        <div class="login-box-label">Google 帳號登入</div>
 
         <div id="google-signin-button" class="google-btn-slot"></div>
         <div id="login-status" class="login-status hidden"></div>
@@ -194,7 +187,7 @@
           <div class="settings-card-head">
             <div class="settings-version-head">
               <h2 class="settings-card-title">🔄 網站版本與更新</h2>
-              <span id="settings-version-pill" class="version-pill">v2.1.0</span>
+              <span id="settings-version-pill" class="version-pill">v2.1.1</span>
             </div>
             <p id="settings-version-status" class="settings-card-desc">點擊下方按鈕可手動檢查網站是否有新版本。</p>
           </div>
@@ -342,9 +335,9 @@
   <div id="toast" class="toast hidden"></div>
 
   <!-- Scripts -->
-  <script src="./config.js?v=2.1.0"></script>
-  <script src="./cache.js?v=2.1.0"></script>
-  <script src="./image-utils.js?v=2.1.0"></script>
-  <script src="./app.js?v=2.1.0"></script>
+  <script src="./config.js?v=2.1.1"></script>
+  <script src="./cache.js?v=2.1.1"></script>
+  <script src="./image-utils.js?v=2.1.1"></script>
+  <script src="./app.js?v=2.1.1"></script>
 </body>
 </html>
