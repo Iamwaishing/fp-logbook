@@ -1436,6 +1436,9 @@ body.scroll-locked {
   font-weight: 600;
   display: inline-flex;
   align-items: center;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .settings-btn-stack {

@@ -4,7 +4,7 @@
  * ============================================================================
  */
 (function () {
-  const APP_VERSION = '2.2.1';
+  const APP_VERSION = '2.2.2';
   const SESSION_KEY = 'couple_logbook_session_v1';
   const DRAFT_KEY = 'couple_logbook_draft_v1';
   const PUSH_PROMPT_DISMISSED_KEY = 'couple_logbook_push_prompt_dismissed_v1';
@@ -32,6 +32,10 @@
     scrollLockY: 0,
     latestVersionInfo: null,
     lastUpdateCheckAt: 0,
+    // Hidden test mode (in-memory only; auto-hides on reload)
+    devToolsUnlocked: false,
+    versionTapCount: 0,
+    versionTapTimer: null,
     // Native Push
     swRegistration: null,
     pushSubscription: null,
@@ -126,6 +130,7 @@
     $('push-test-btn').addEventListener('click', sendTestPushNotification);
     $('push-prompt-enable-btn').addEventListener('click', handlePushPromptEnable);
     $('push-prompt-later-btn').addEventListener('click', handlePushPromptLater);
+    $('settings-version-pill').addEventListener('click', handleVersionPillTap);
     ['push-pref-entry', 'push-pref-like', 'push-pref-anniv', 'push-pref-discreet'].forEach(function (id) {
       $(id).addEventListener('change', savePushPreferences);
     });
@@ -1230,7 +1235,7 @@
       if (sub && res.ok && res.subscribedThisDevice) {
         statusEl.textContent = '✅ 本裝置已開啟原生手機通知（帳號共 ' + (res.deviceCount || 1) + ' 部裝置接收中）。';
         prefsGroup.classList.remove('hidden');
-        testBtn.classList.remove('hidden');
+        testBtn.classList.toggle('hidden', !state.devToolsUnlocked);
         toggleBtn.className = 'btn-lg btn-danger-outline';
         toggleBtn.textContent = '關閉本裝置手機通知';
       } else {
@@ -1242,6 +1247,24 @@
       }
     } catch (err) {
       statusEl.textContent = '無法讀取推播狀態：' + err.message;
+    }
+  }
+
+  function handleVersionPillTap() {
+    state.versionTapCount++;
+    clearTimeout(state.versionTapTimer);
+    state.versionTapTimer = setTimeout(function () {
+      state.versionTapCount = 0;
+    }, 2000);
+
+    if (state.versionTapCount >= 5) {
+      state.versionTapCount = 0;
+      clearTimeout(state.versionTapTimer);
+      state.devToolsUnlocked = !state.devToolsUnlocked;
+      refreshPushUi();
+      showToast(state.devToolsUnlocked
+        ? '🛠️ 已解鎖測試通知按鈕（重開 App 會自動隱藏）'
+        : '已隱藏測試通知按鈕');
     }
   }
 
