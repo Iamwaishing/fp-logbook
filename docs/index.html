@@ -8,11 +8,11 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="Log Book" />
   <title>Our Log Book</title>
-  <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png?v=2.2.0" />
-  <link rel="icon" type="image/svg+xml" href="./icon.svg?v=2.2.0" />
-  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png?v=2.2.0" />
-  <link rel="manifest" href="./manifest.json?v=2.2.0" />
-  <link rel="stylesheet" href="./styles.css?v=2.2.0" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png?v=2.2.1" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg?v=2.2.1" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png?v=2.2.1" />
+  <link rel="manifest" href="./manifest.json?v=2.2.1" />
+  <link rel="stylesheet" href="./styles.css?v=2.2.1" />
   <!-- Google Identity Services (Official Google Sign-In) -->
   <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
@@ -222,7 +222,7 @@
           <div class="settings-card-head">
             <div class="settings-version-head">
               <h2 class="settings-card-title">🔄 網站版本與更新</h2>
-              <span id="settings-version-pill" class="version-pill">v2.2.0</span>
+              <span id="settings-version-pill" class="version-pill">v2.2.1</span>
             </div>
             <p id="settings-version-status" class="settings-card-desc">點擊下方按鈕可手動檢查網站是否有新版本。</p>
           </div>
@@ -353,6 +353,23 @@
   </div>
 
   <!-- =================================================================== -->
+  <!-- FIRST-VISIT PUSH NOTIFICATION WELCOME PROMPT (v2.2.1)               -->
+  <!-- =================================================================== -->
+  <div id="push-prompt-modal" class="loading-overlay hidden" role="dialog" aria-modal="true">
+    <div class="prompt-popup">
+      <div class="prompt-icon-badge">🔔</div>
+      <h2 class="prompt-title">開啟專屬手機通知？</h2>
+      <p class="prompt-desc">
+        另一半發佈新回憶、派 ❤️，以及每年週年、第 1000 日等大日子（當日及提前 7 日 &amp; 1 日）都會即時彈通知給你！
+      </p>
+      <div class="settings-btn-stack" style="width:100%">
+        <button id="push-prompt-enable-btn" class="btn-lg btn-primary" type="button">🔔 立即開啟通知</button>
+        <button id="push-prompt-later-btn" class="btn-lg btn-ghost" type="button">稍後再說</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- =================================================================== -->
   <!-- GLOBAL LOADING POP-UP OVERLAY                                       -->
   <!-- =================================================================== -->
   <div id="loading-overlay" class="loading-overlay hidden" role="status" aria-live="polite">
@@ -370,9 +387,9 @@
   <div id="toast" class="toast hidden"></div>
 
   <!-- Scripts -->
-  <script src="./config.js?v=2.2.0"></script>
-  <script src="./cache.js?v=2.2.0"></script>
-  <script src="./image-utils.js?v=2.2.0"></script>
-  <script src="./app.js?v=2.2.0"></script>
+  <script src="./config.js?v=2.2.1"></script>
+  <script src="./cache.js?v=2.2.1"></script>
+  <script src="./image-utils.js?v=2.2.1"></script>
+  <script src="./app.js?v=2.2.1"></script>
 </body>
 </html>

@@ -4,9 +4,10 @@
  * ============================================================================
  */
 (function () {
-  const APP_VERSION = '2.2.0';
+  const APP_VERSION = '2.2.1';
   const SESSION_KEY = 'couple_logbook_session_v1';
   const DRAFT_KEY = 'couple_logbook_draft_v1';
+  const PUSH_PROMPT_DISMISSED_KEY = 'couple_logbook_push_prompt_dismissed_v1';
   const MOODS = ['🥰', '✨', '😋', '☕', '🌿', '🎉', '😴', '🥹'];
   const PRESET_COLORS = ['#E57C98', '#9E88DC', '#F09A7B', '#6DB3A8', '#74A9DF', '#D99B52'];
   const SPECIAL_MILESTONE_DAYS = [520, 521, 1314, 3344];
@@ -34,6 +35,7 @@
     // Native Push
     swRegistration: null,
     pushSubscription: null,
+    hasCheckedPushPrompt: false,
     // Composer
     editingId: null,
     draftMood: '🥰',
@@ -122,6 +124,8 @@
     $('clear-cache-btn').addEventListener('click', clearLocalPhotoCache);
     $('push-toggle-btn').addEventListener('click', togglePushSubscription);
     $('push-test-btn').addEventListener('click', sendTestPushNotification);
+    $('push-prompt-enable-btn').addEventListener('click', handlePushPromptEnable);
+    $('push-prompt-later-btn').addEventListener('click', handlePushPromptLater);
     ['push-pref-entry', 'push-pref-like', 'push-pref-anniv', 'push-pref-discreet'].forEach(function (id) {
       $(id).addEventListener('change', savePushPreferences);
     });
@@ -140,10 +144,12 @@
       }
     });
 
-    // Loading 期間徹底禁止觸控滑動背景畫面（特別針對 iOS Safari）
-    $('loading-overlay').addEventListener('touchmove', function (e) {
-      e.preventDefault();
-    }, { passive: false });
+    // Loading / Prompt 彈窗期間徹底禁止觸控滑動背景畫面（特別針對 iOS Safari）
+    ['loading-overlay', 'push-prompt-modal'].forEach(function (id) {
+      $(id).addEventListener('touchmove', function (e) {
+        e.preventDefault();
+      }, { passive: false });
+    });
 
     ['settings-u1-color', 'settings-u2-color'].forEach(function (id) {
       $(id).addEventListener('input', syncColorSwatches);
@@ -470,6 +476,7 @@
       persistSession();
       renderHeader();
       renderAll();
+      maybeShowPushWelcomePrompt();
       if (showToastMsg) showToast('已同步最新內容 ✨');
     } catch (err) {
       if (state.sessionToken) {
@@ -577,6 +584,8 @@
     renderTrash();
     if (state.activeTab === 'settings') {
       populateSettingsForm();
+      renderNextMilestoneBanner();
+      refreshPushUi();
       refreshCacheStats();
     }
   }
@@ -1046,6 +1055,48 @@
     } catch (err) {
       return null;
     }
+  }
+
+  async function maybeShowPushWelcomePrompt() {
+    if (state.hasCheckedPushPrompt) return;
+    state.hasCheckedPushPrompt = true;
+
+    if (!state.meta.pushEnabled || !state.meta.vapidPublicKey) return;
+    if (isIosDevice() && !isStandalonePwa()) return;
+    if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) return;
+    if (Notification.permission !== 'default') return;
+    try {
+      if (localStorage.getItem(PUSH_PROMPT_DISMISSED_KEY) === '1') return;
+    } catch (e) {}
+
+    try {
+      const reg = state.swRegistration || await registerServiceWorker();
+      const existing = reg && reg.pushManager ? await reg.pushManager.getSubscription() : null;
+      if (existing) {
+        state.pushSubscription = existing;
+        return;
+      }
+      lockBackgroundScroll();
+      $('push-prompt-modal').classList.remove('hidden');
+    } catch (e) {}
+  }
+
+  function closePushPromptModal() {
+    $('push-prompt-modal').classList.add('hidden');
+    unlockBackgroundScroll();
+  }
+
+  function handlePushPromptEnable() {
+    // 必須保持同步呼叫 togglePushSubscription，先符合 iOS Safari 用戶點擊手勢要求
+    try { localStorage.setItem(PUSH_PROMPT_DISMISSED_KEY, '1'); } catch (e) {}
+    $('push-prompt-modal').classList.add('hidden');
+    togglePushSubscription();
+  }
+
+  function handlePushPromptLater() {
+    try { localStorage.setItem(PUSH_PROMPT_DISMISSED_KEY, '1'); } catch (e) {}
+    closePushPromptModal();
+    showToast('日後隨時可到「設定」開啟通知');
   }
 
   function isIosDevice() {
