@@ -1444,6 +1444,75 @@ body.scroll-locked {
   gap: 10px;
 }
 
+.milestone-banner {
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--gradient-pill);
+  border: 1px solid #F0DDEA;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.push-prefs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 14px;
+  border-radius: 12px;
+  background: var(--surface-tint);
+  border: 1px solid var(--border);
+  cursor: pointer;
+}
+
+.toggle-label {
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+}
+
+.toggle-checkbox {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 44px;
+  height: 26px;
+  border-radius: 999px;
+  background: #E2D5DE;
+  position: relative;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background 0.18s ease;
+}
+
+.toggle-checkbox::after {
+  content: '';
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #FFFFFF;
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.16);
+  transition: transform 0.18s ease;
+}
+
+.toggle-checkbox:checked {
+  background: var(--rose);
+}
+
+.toggle-checkbox:checked::after {
+  transform: translateX(18px);
+}
+
 .loading-overlay {
   position: fixed;
   inset: 0;

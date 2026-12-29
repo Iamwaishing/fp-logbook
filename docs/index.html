@@ -8,11 +8,11 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="Log Book" />
   <title>Our Log Book</title>
-  <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png?v=2.1.2" />
-  <link rel="icon" type="image/svg+xml" href="./icon.svg?v=2.1.2" />
-  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png?v=2.1.2" />
-  <link rel="manifest" href="./manifest.json?v=2.1.2" />
-  <link rel="stylesheet" href="./styles.css?v=2.1.2" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png?v=2.2.0" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg?v=2.2.0" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png?v=2.2.0" />
+  <link rel="manifest" href="./manifest.json?v=2.2.0" />
+  <link rel="stylesheet" href="./styles.css?v=2.2.0" />
   <!-- Google Identity Services (Official Google Sign-In) -->
   <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
@@ -174,7 +174,41 @@
           <button id="settings-save-btn" class="btn-lg btn-primary" type="button">儲存設定至 Google Sheet</button>
         </section>
 
-        <!-- Card 2: Local Photo Cache -->
+        <!-- Card 2: Native Push Notifications & Anniversary Milestones -->
+        <section class="settings-card">
+          <div class="settings-card-head">
+            <h2 class="settings-card-title">🔔 手機推播通知與紀念日</h2>
+            <p id="push-status-text" class="settings-card-desc">正在檢查本裝置推播狀態…</p>
+          </div>
+
+          <div id="settings-next-milestone" class="milestone-banner hidden"></div>
+
+          <div id="push-prefs-group" class="push-prefs-list hidden">
+            <label class="toggle-row">
+              <span class="toggle-label">另一半發佈新回憶時通知我</span>
+              <input id="push-pref-entry" class="toggle-checkbox" type="checkbox" checked />
+            </label>
+            <label class="toggle-row">
+              <span class="toggle-label">另一半派 ❤️ 俾我嘅回憶時通知我</span>
+              <input id="push-pref-like" class="toggle-checkbox" type="checkbox" checked />
+            </label>
+            <label class="toggle-row">
+              <span class="toggle-label">紀念日與大日子提醒（當日＋提前 7 日 &amp; 1 日）</span>
+              <input id="push-pref-anniv" class="toggle-checkbox" type="checkbox" checked />
+            </label>
+            <label class="toggle-row">
+              <span class="toggle-label">低調私密預覽（鎖屏不顯示標題內容）</span>
+              <input id="push-pref-discreet" class="toggle-checkbox" type="checkbox" />
+            </label>
+          </div>
+
+          <div class="settings-btn-stack">
+            <button id="push-toggle-btn" class="btn-lg btn-primary" type="button">🔔 開啟本裝置手機通知</button>
+            <button id="push-test-btn" class="btn-lg btn-secondary hidden" type="button">發送測試通知俾自己</button>
+          </div>
+        </section>
+
+        <!-- Card 3: Local Photo Cache -->
         <section class="settings-card">
           <div class="settings-card-head">
             <h2 class="settings-card-title">🧹 本機相片快取</h2>
@@ -188,7 +222,7 @@
           <div class="settings-card-head">
             <div class="settings-version-head">
               <h2 class="settings-card-title">🔄 網站版本與更新</h2>
-              <span id="settings-version-pill" class="version-pill">v2.1.2</span>
+              <span id="settings-version-pill" class="version-pill">v2.2.0</span>
             </div>
             <p id="settings-version-status" class="settings-card-desc">點擊下方按鈕可手動檢查網站是否有新版本。</p>
           </div>
@@ -336,9 +370,9 @@
   <div id="toast" class="toast hidden"></div>
 
   <!-- Scripts -->
-  <script src="./config.js?v=2.1.2"></script>
-  <script src="./cache.js?v=2.1.2"></script>
-  <script src="./image-utils.js?v=2.1.2"></script>
-  <script src="./app.js?v=2.1.2"></script>
+  <script src="./config.js?v=2.2.0"></script>
+  <script src="./cache.js?v=2.2.0"></script>
+  <script src="./image-utils.js?v=2.2.0"></script>
+  <script src="./app.js?v=2.2.0"></script>
 </body>
 </html>

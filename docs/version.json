@@ -1,5 +1,5 @@
 {
-  "version": "2.1.2",
-  "updatedAt": "2026-12-27",
-  "notes": "加入 iPhone / Android 專用高清 PNG 主畫面 App Icon"
+  "version": "2.2.0",
+  "updatedAt": "2026-12-28",
+  "notes": "加入原生 PWA 手機推播通知（新回憶、派心心、每年週年與百日/520/1000/1314 等大日子當日及提前 7 日 & 1 日預告）"
 }

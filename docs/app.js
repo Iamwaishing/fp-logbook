@@ -4,11 +4,12 @@
  * ============================================================================
  */
 (function () {
-  const APP_VERSION = '2.1.2';
+  const APP_VERSION = '2.2.0';
   const SESSION_KEY = 'couple_logbook_session_v1';
   const DRAFT_KEY = 'couple_logbook_draft_v1';
   const MOODS = ['🥰', '✨', '😋', '☕', '🌿', '🎉', '😴', '🥹'];
   const PRESET_COLORS = ['#E57C98', '#9E88DC', '#F09A7B', '#6DB3A8', '#74A9DF', '#D99B52'];
+  const SPECIAL_MILESTONE_DAYS = [520, 521, 1314, 3344];
   const PHOTO_BATCH_SIZE = 6;
 
   const cfg = window.LOGBOOK_CONFIG || {};
@@ -16,7 +17,7 @@
   const state = {
     sessionToken: null,
     user: null,
-    meta: { coupleTitle: cfg.FALLBACK_TITLE || 'Our Log Book', anniversaryDate: '', users: [] },
+    meta: { coupleTitle: cfg.FALLBACK_TITLE || 'Our Log Book', anniversaryDate: '', pushEnabled: false, vapidPublicKey: '', users: [] },
     entries: [],
     trash: [],
     activeTab: 'timeline',
@@ -30,6 +31,9 @@
     scrollLockY: 0,
     latestVersionInfo: null,
     lastUpdateCheckAt: 0,
+    // Native Push
+    swRegistration: null,
+    pushSubscription: null,
     // Composer
     editingId: null,
     draftMood: '🥰',
@@ -55,6 +59,7 @@
     bindEvents();
     renderMoodPicker();
     renderPresetColors();
+    registerServiceWorker();
 
     // 啟動時自動無快取偵測網站有冇新版本
     checkForWebUpdate(false);
@@ -115,6 +120,11 @@
     $('empty-trash-btn').addEventListener('click', confirmEmptyTrash);
     $('settings-save-btn').addEventListener('click', saveSettingsConfig);
     $('clear-cache-btn').addEventListener('click', clearLocalPhotoCache);
+    $('push-toggle-btn').addEventListener('click', togglePushSubscription);
+    $('push-test-btn').addEventListener('click', sendTestPushNotification);
+    ['push-pref-entry', 'push-pref-like', 'push-pref-anniv', 'push-pref-discreet'].forEach(function (id) {
+      $(id).addEventListener('change', savePushPreferences);
+    });
     $('check-update-btn').addEventListener('click', function () { checkForWebUpdate(true); });
     $('apply-update-btn').addEventListener('click', applyWebUpdate);
     $('update-banner-btn').addEventListener('click', applyWebUpdate);
@@ -537,6 +547,8 @@
       renderTrash();
     } else if (tab === 'settings') {
       populateSettingsForm();
+      renderNextMilestoneBanner();
+      refreshPushUi();
       refreshCacheStats();
     }
   }
@@ -1013,11 +1025,287 @@
       persistSession();
       renderHeader();
       renderAll();
+      renderNextMilestoneBanner();
       showToast('設定已更新並寫入 Google Sheet ✨');
     } catch (err) {
       hideLoading();
       showToast('儲存失敗：' + err.message);
     }
+  }
+
+  /* ==========================================================================
+   * Native PWA Web Push & Next Milestone Countdown (v2.2.0)
+   * ======================================================================== */
+
+  async function registerServiceWorker() {
+    if (!('serviceWorker' in navigator)) return null;
+    try {
+      const reg = await navigator.serviceWorker.register('./sw.js', { scope: './' });
+      state.swRegistration = reg;
+      return reg;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function isIosDevice() {
+    return /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  }
+
+  function isStandalonePwa() {
+    return window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+  }
+
+  function isMilestoneDayClient(days) {
+    if (days >= 100 && days <= 1000 && days % 100 === 0) return true;
+    if (days > 1000 && days % 500 === 0) return true;
+    return SPECIAL_MILESTONE_DAYS.indexOf(days) !== -1;
+  }
+
+  function computeNextMilestone(anniversaryDate) {
+    if (!anniversaryDate || !/^\d{4}-\d{2}-\d{2}$/.test(anniversaryDate)) return null;
+    const parts = anniversaryDate.split('-').map(Number);
+    const startUtc = Date.UTC(parts[0], parts[1] - 1, parts[2]);
+    const now = new Date();
+    const todayUtc = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+
+    // 往後掃描最多 400 天，找出最近的週年紀念日或大日子
+    for (let offset = 0; offset <= 400; offset++) {
+      const checkUtc = todayUtc + offset * 86400000;
+      const diffDays = Math.round((checkUtc - startUtc) / 86400000);
+      if (diffDays < 0) continue;
+
+      const dt = new Date(checkUtc);
+      const cy = dt.getUTCFullYear();
+      const cm = dt.getUTCMonth() + 1;
+      const cd = dt.getUTCDate();
+      const daysTogether = diffDays + 1;
+      const years = cy - parts[0];
+      const isLeap = (cy % 4 === 0 && cy % 100 !== 0) || (cy % 400 === 0);
+      const dateLabel = cy + '/' + String(cm).padStart(2, '0') + '/' + String(cd).padStart(2, '0');
+
+      const isAnniv = years >= 1 && (
+        (cm === parts[1] && cd === parts[2]) ||
+        (parts[1] === 2 && parts[2] === 29 && !isLeap && cm === 2 && cd === 28)
+      );
+      if (isAnniv) {
+        return { offset: offset, dateLabel: dateLabel, label: '在一起第 ' + years + ' 週年紀念日', emoji: '💍' };
+      }
+      if (isMilestoneDayClient(daysTogether)) {
+        return { offset: offset, dateLabel: dateLabel, label: '在一起第 ' + daysTogether + ' 日', emoji: '🎉' };
+      }
+    }
+    return null;
+  }
+
+  function renderNextMilestoneBanner() {
+    const el = $('settings-next-milestone');
+    const next = computeNextMilestone(state.meta.anniversaryDate);
+    if (!next) {
+      el.classList.add('hidden');
+      return;
+    }
+    const countdown = next.offset === 0
+      ? '就是今日！💕'
+      : (next.offset === 1 ? '聽日就到啦！' : '仲有 ' + next.offset + ' 天');
+    el.textContent = next.emoji + ' 下一個大日子：' + next.label + '（' + next.dateLabel + ' · ' + countdown + '）';
+    el.classList.remove('hidden');
+  }
+
+  async function refreshPushUi() {
+    const statusEl = $('push-status-text');
+    const prefsGroup = $('push-prefs-group');
+    const toggleBtn = $('push-toggle-btn');
+    const testBtn = $('push-test-btn');
+
+    renderNextMilestoneBanner();
+
+    if (isIosDevice() && !isStandalonePwa()) {
+      statusEl.textContent = '💡 iPhone 用戶請先由主畫面嘅粉彩心心 Log Book 圖示打開，先可以開啟原生手機推播通知！';
+      prefsGroup.classList.add('hidden');
+      testBtn.classList.add('hidden');
+      toggleBtn.disabled = true;
+      toggleBtn.className = 'btn-lg btn-secondary';
+      toggleBtn.textContent = '請由主畫面圖示打開以啟用通知';
+      return;
+    }
+
+    if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+      statusEl.textContent = '此瀏覽器目前不支援原生網頁推播（iPhone 需 iOS 16.4 以上並從主畫面開啟）。';
+      prefsGroup.classList.add('hidden');
+      testBtn.classList.add('hidden');
+      toggleBtn.disabled = true;
+      toggleBtn.className = 'btn-lg btn-secondary';
+      toggleBtn.textContent = '此瀏覽器不支援推播';
+      return;
+    }
+
+    if (!state.meta.pushEnabled || !state.meta.vapidPublicKey) {
+      statusEl.textContent = '⚙️ 後端尚未填好 Cloudflare Worker 推播設定，請依照 PUSH_SETUP_GUIDE.md 完成後按右上角 ↻ 同步。';
+      prefsGroup.classList.add('hidden');
+      testBtn.classList.add('hidden');
+      toggleBtn.disabled = true;
+      toggleBtn.className = 'btn-lg btn-secondary';
+      toggleBtn.textContent = '等待完成推播後端設定';
+      return;
+    }
+
+    toggleBtn.disabled = false;
+
+    try {
+      const reg = state.swRegistration || await registerServiceWorker();
+      const sub = reg && reg.pushManager ? await reg.pushManager.getSubscription() : null;
+      state.pushSubscription = sub;
+
+      if (Notification.permission === 'denied') {
+        statusEl.textContent = '⛔ 你曾拒絕此網站的通知權限，請到手機「設定 → 通知 → Log Book」重新開啟。';
+        prefsGroup.classList.add('hidden');
+        testBtn.classList.add('hidden');
+        toggleBtn.className = 'btn-lg btn-secondary';
+        toggleBtn.textContent = '請於手機系統設定開啟通知權限';
+        toggleBtn.disabled = true;
+        return;
+      }
+
+      const res = await apiPost('get_push_status', { endpoint: sub ? sub.endpoint : '' });
+      if (res.ok && res.prefs) {
+        $('push-pref-entry').checked = Boolean(res.prefs.notifyNewEntry);
+        $('push-pref-like').checked = Boolean(res.prefs.notifyLike);
+        $('push-pref-anniv').checked = Boolean(res.prefs.notifyAnniversary);
+        $('push-pref-discreet').checked = Boolean(res.prefs.discreetPreview);
+      }
+
+      if (sub && res.ok && res.subscribedThisDevice) {
+        statusEl.textContent = '✅ 本裝置已開啟原生手機通知（帳號共 ' + (res.deviceCount || 1) + ' 部裝置接收中）。';
+        prefsGroup.classList.remove('hidden');
+        testBtn.classList.remove('hidden');
+        toggleBtn.className = 'btn-lg btn-danger-outline';
+        toggleBtn.textContent = '關閉本裝置手機通知';
+      } else {
+        statusEl.textContent = '尚未於本裝置開啟通知。開啟後，對方寫新回憶、派心心或紀念日當日／提前 7 日 & 1 日都會直接彈系統通知！';
+        prefsGroup.classList.add('hidden');
+        testBtn.classList.add('hidden');
+        toggleBtn.className = 'btn-lg btn-primary';
+        toggleBtn.textContent = '🔔 開啟本裝置手機通知';
+      }
+    } catch (err) {
+      statusEl.textContent = '無法讀取推播狀態：' + err.message;
+    }
+  }
+
+  function readPushPrefsFromUi() {
+    return {
+      notifyNewEntry: $('push-pref-entry').checked,
+      notifyLike: $('push-pref-like').checked,
+      notifyAnniversary: $('push-pref-anniv').checked,
+      discreetPreview: $('push-pref-discreet').checked
+    };
+  }
+
+  async function togglePushSubscription() {
+    if (state.pushSubscription) {
+      // 取消訂閱
+      showLoading('正在關閉通知…', '正在移除本裝置的推播訂閱');
+      try {
+        const endpoint = state.pushSubscription.endpoint;
+        await apiPost('delete_push_sub', { endpoint: endpoint });
+        await state.pushSubscription.unsubscribe();
+        state.pushSubscription = null;
+        hideLoading();
+        await refreshPushUi();
+        showToast('已關閉本裝置手機通知');
+      } catch (err) {
+        hideLoading();
+        showToast('關閉失敗：' + err.message);
+      }
+      return;
+    }
+
+    // 開啟訂閱
+    showLoading('正在開啟手機通知…', '請在系統彈窗按「允許」');
+    try {
+      const perm = await Notification.requestPermission();
+      if (perm !== 'granted') {
+        hideLoading();
+        await refreshPushUi();
+        showToast('未獲授權開啟通知');
+        return;
+      }
+
+      const reg = state.swRegistration || await registerServiceWorker();
+      if (!reg || !reg.pushManager) {
+        throw new Error('Service Worker 尚未就緒，請重新整理後再試');
+      }
+
+      const appServerKey = urlBase64ToUint8Array(state.meta.vapidPublicKey);
+      const sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: appServerKey
+      });
+      state.pushSubscription = sub;
+
+      const deviceLabel = isIosDevice() ? 'iPhone / iPad' : (/Android/i.test(navigator.userAgent) ? 'Android 手機' : '電腦瀏覽器');
+      const res = await apiPost('save_push_sub', {
+        subscription: sub.toJSON(),
+        deviceLabel: deviceLabel,
+        prefs: readPushPrefsFromUi()
+      });
+
+      hideLoading();
+      if (!res.ok) {
+        showToast(res.message || '儲存推播訂閱失敗');
+        return;
+      }
+      await refreshPushUi();
+      showToast('已成功開啟本裝置手機通知 🔔');
+    } catch (err) {
+      hideLoading();
+      showToast('開啟通知失敗：' + err.message);
+    }
+  }
+
+  async function savePushPreferences() {
+    if (!state.pushSubscription) return;
+    try {
+      const res = await apiPost('update_push_prefs', {
+        endpoint: state.pushSubscription.endpoint,
+        prefs: readPushPrefsFromUi()
+      });
+      if (res.ok) {
+        showToast('已更新通知偏好 ✨');
+      }
+    } catch (err) {
+      showToast('更新通知偏好失敗：' + err.message);
+    }
+  }
+
+  async function sendTestPushNotification() {
+    showLoading('正在發送測試通知…', '幾秒內你的手機就會彈出通知');
+    try {
+      const endpoint = state.pushSubscription ? state.pushSubscription.endpoint : '';
+      const res = await apiPost('send_test_push', { endpoint: endpoint });
+      hideLoading();
+      if (!res.ok) {
+        showToast(res.message || '測試通知發送失敗');
+        return;
+      }
+      showToast('已送出測試通知，請留意手機頂部 🔔');
+    } catch (err) {
+      hideLoading();
+      showToast('發送失敗：' + err.message);
+    }
+  }
+
+  function urlBase64ToUint8Array(base64String) {
+    const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+    const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+    const raw = window.atob(base64);
+    const output = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) {
+      output[i] = raw.charCodeAt(i);
+    }
+    return output;
   }
 
   async function refreshCacheStats() {
