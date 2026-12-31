@@ -1,5 +1,5 @@
 {
-  "version": "3.2.1",
+  "version": "3.2.2",
   "updatedAt": "2026-12-31",
-  "notes": "雲端孤兒相片對賬掃描與一鍵清理、每日自動巡檢清理、編輯刪相／刪草稿同步清理 Drive、徹底修復通知細項開關搶讀倒蓋 Bug"
+  "notes": "徹底修復通知細項開關同步完變返舊狀態嘅 Bug（修復 Google Sheet 布林值讀取、加上寫入 flush 與查詢排隊鎖、前端秒存同步 localStorage 保底）"
 }

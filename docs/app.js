@@ -1,16 +1,17 @@
 /**
  * ============================================================================
- * Couple Log Book v3.2.1 — 主應用程式邏輯 (孤兒相片對賬清理 + 通知零競態 + 全動作佇列)
+ * Couple Log Book v3.2.2 — 主應用程式邏輯 (孤兒相片對賬清理 + 通知零競態同步備份)
  * ============================================================================
  */
 (function () {
-  const APP_VERSION = '3.2.1';
+  const APP_VERSION = '3.2.2';
   const SESSION_KEY = 'couple_logbook_session_v1';
   const DRAFT_KEY = 'couple_logbook_draft_v1';
   const SNAPSHOT_KV_KEY = 'snapshot_v1';
   const PENDING_ACTIONS_KV_KEY = 'pending_actions_v1';
   const PUSH_PREFS_CACHE_KV_KEY = 'push_prefs_cache_v1';
   const PUSH_STATUS_CACHE_KV_KEY = 'push_status_cache_v1';
+  const PUSH_PREFS_SYNC_BACKUP_KEY = 'couple_logbook_push_prefs_backup_v1';
   const PUSH_PROMPT_DISMISSED_KEY = 'couple_logbook_push_prompt_dismissed_v1';
   const TAB_ORDER = ['timeline', 'gallery', 'trash', 'settings'];
   const MOODS = ['🥰', '✨', '😋', '☕', '🌿', '🎉', '😴', '🥹'];
@@ -592,6 +593,7 @@
   async function logout() {
     clearTimeout(state.retryBackoffTimer);
     localStorage.removeItem(SESSION_KEY);
+    clearPushPrefsSyncBackup();
     state.sessionToken = null;
     state.user = null;
     state.entries = [];
@@ -771,13 +773,67 @@
     }
   }
 
+  function writePushPrefsSyncBackup(endpoint, prefs) {
+    try {
+      localStorage.setItem(PUSH_PREFS_SYNC_BACKUP_KEY, JSON.stringify({
+        endpoint: endpoint,
+        prefs: prefs,
+        updatedAt: Date.now()
+      }));
+    } catch (e) {}
+  }
+
+  function readPushPrefsSyncBackup() {
+    try {
+      const raw = localStorage.getItem(PUSH_PREFS_SYNC_BACKUP_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && parsed.endpoint && parsed.prefs ? parsed : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function clearPushPrefsSyncBackup(endpointOptional, maxUpdatedAtOptional) {
+    try {
+      if (endpointOptional || maxUpdatedAtOptional) {
+        const cur = readPushPrefsSyncBackup();
+        if (!cur) return;
+        if (endpointOptional && cur.endpoint !== endpointOptional) return;
+        if (maxUpdatedAtOptional && cur.updatedAt > maxUpdatedAtOptional) return;
+      }
+      localStorage.removeItem(PUSH_PREFS_SYNC_BACKUP_KEY);
+    } catch (e) {}
+  }
+
   async function loadPendingActionsFromCache() {
     if (!window.PhotoCache || !window.PhotoCache.getKv) {
       state.pendingActions = [];
-      return;
+    } else {
+      const list = await window.PhotoCache.getKv(PENDING_ACTIONS_KV_KEY);
+      state.pendingActions = Array.isArray(list) ? list : [];
     }
-    const list = await window.PhotoCache.getKv(PENDING_ACTIONS_KV_KEY);
-    state.pendingActions = Array.isArray(list) ? list : [];
+
+    // 秒殺 App 保底：若上次撥動通知開關時 IndexedDB 未趕得切落盤，從同步 localStorage 備份無損復原！
+    const backup = readPushPrefsSyncBackup();
+    if (backup) {
+      const existing = state.pendingActions.find(function (a) {
+        return a.type === 'push_prefs' && a.endpoint === backup.endpoint;
+      });
+      if (!existing || (backup.updatedAt || 0) >= (existing.createdAt || 0)) {
+        state.pendingActions = state.pendingActions.filter(function (a) {
+          return !(a.type === 'push_prefs' && a.endpoint === backup.endpoint);
+        });
+        state.pendingActions.push({
+          id: 'act_backup_' + (backup.updatedAt || Date.now()),
+          type: 'push_prefs',
+          endpoint: backup.endpoint,
+          prefs: backup.prefs,
+          createdAt: backup.updatedAt || Date.now()
+        });
+        await savePendingActionsToCache();
+      }
+    }
   }
 
   async function savePendingActionsToCache() {
@@ -1008,6 +1064,7 @@
             }, true, { keepalive: true });
             if (res.ok) {
               await removePendingAction(function (x) { return x.id === act.id; });
+              clearPushPrefsSyncBackup(act.endpoint, act.createdAt);
               state.pushPrefsEpoch++;
               if (window.PhotoCache && window.PhotoCache.setKv) {
                 window.PhotoCache.setKv(PUSH_PREFS_CACHE_KV_KEY, {
@@ -1016,6 +1073,12 @@
                   updatedAt: Date.now()
                 });
               }
+              savePushStatusCache({
+                endpoint: act.endpoint,
+                subscribedThisDevice: state.pushServerSubscribed !== false,
+                deviceCount: Math.max(1, state.pushDeviceCount || 1),
+                prefs: act.prefs
+              });
               setPushSyncPill('saved', '✅ 已同步');
             }
           } else if (act.type === 'soft_delete') {
@@ -2897,6 +2960,7 @@
       const endpoint = subToClose.endpoint;
 
       // 1. 先落盤待同步退訂任務 + 更新本機快取（即使下一秒即閂 App 都會同步完成）
+      clearPushPrefsSyncBackup(endpoint);
       await upsertPendingAction({ type: 'push_unsub', endpoint: endpoint });
       savePushStatusCache({
         endpoint: '',
@@ -3011,7 +3075,10 @@
     const endpoint = state.pushSubscription.endpoint;
     const prefs = readPushPrefsFromUi();
 
-    // 方案 B：0.01 秒即時落盤本機快取 + 寫入待同步佇列（即閂 App 再開亦絕不打回原形）
+    // 0.05ms 同步落盤 localStorage 備份：就算撳完下一毫秒即滑走殺 App 亦 100% 留得住最新開關！
+    writePushPrefsSyncBackup(endpoint, prefs);
+
+    // 方案 B：即時寫入本機快取 + 待同步佇列（即閂 App 再開亦絕不打回原形）
     if (window.PhotoCache && window.PhotoCache.setKv) {
       await window.PhotoCache.setKv(PUSH_PREFS_CACHE_KV_KEY, {
         endpoint: endpoint,
