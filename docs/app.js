@@ -1,15 +1,16 @@
 /**
  * ============================================================================
- * Couple Log Book v3.1.0 — 主應用程式邏輯 (先落盤後上傳 + 待同步佇列 + 原生動畫)
+ * Couple Log Book v3.2.0 — 主應用程式邏輯 (全動作本地優先佇列 + 可續刪 + 秒開縮圖)
  * ============================================================================
  */
 (function () {
-  const APP_VERSION = '3.1.0';
+  const APP_VERSION = '3.2.0';
   const SESSION_KEY = 'couple_logbook_session_v1';
   const DRAFT_KEY = 'couple_logbook_draft_v1';
   const SNAPSHOT_KV_KEY = 'snapshot_v1';
   const PENDING_ACTIONS_KV_KEY = 'pending_actions_v1';
   const PUSH_PREFS_CACHE_KV_KEY = 'push_prefs_cache_v1';
+  const PUSH_STATUS_CACHE_KV_KEY = 'push_status_cache_v1';
   const PUSH_PROMPT_DISMISSED_KEY = 'couple_logbook_push_prompt_dismissed_v1';
   const TAB_ORDER = ['timeline', 'gallery', 'trash', 'settings'];
   const MOODS = ['🥰', '✨', '😋', '☕', '🌿', '🎉', '😴', '🥹'];
@@ -33,16 +34,22 @@
     searchQuery: '',
     photoDataMap: {},
     inFlightIds: new Set(),
-    // Smoothness, Lazy Loading & Sync (v3.1.0)
+    // Smoothness, Lazy Loading & Durable Sync (v3.2.0)
     isSyncing: false,
     isFlushingOutbox: false,
     isFlushingActions: false,
     pushPrefsSyncTimer: null,
     pushSyncHideTimer: null,
+    configSyncHideTimer: null,
+    retryBackoffTimer: null,
+    retryAttemptCount: 0,
+    outboxProgressMap: {},
+    purgeProgressMap: {},
+    lastRenderedDataSig: '',
     thumbObserver: null,
     thumbQueue: new Set(),
     thumbFlushTimer: null,
-    // Gestures & Animated Modals (v3.1.0)
+    // Gestures & Animated Modals
     modalCloseTimers: {},
     ptrStartY: 0,
     ptrPullDist: 0,
@@ -63,9 +70,13 @@
     devToolsUnlocked: false,
     versionTapCount: 0,
     versionTapTimer: null,
-    // Native Push
+    // Native Push (Preloaded + Reconciled)
     swRegistration: null,
     pushSubscription: null,
+    pushServerSubscribed: null,
+    pushDeviceCount: 0,
+    pushStatusLoaded: false,
+    isRefreshingPush: false,
     hasCheckedPushPrompt: false,
     // Composer
     editingId: null,
@@ -88,6 +99,7 @@
 
   function init() {
     cleanCacheBustUrlParams();
+    requestPersistentStorage();
     $('login-brand-title').textContent = cfg.FALLBACK_TITLE || 'Our Log Book';
     $('settings-version-pill').textContent = 'v' + APP_VERSION;
     preventPinchZoom();
@@ -110,6 +122,14 @@
 
     initGoogleSignInButton();
     tryRestoreSession();
+  }
+
+  function requestPersistentStorage() {
+    try {
+      if (navigator.storage && typeof navigator.storage.persist === 'function') {
+        navigator.storage.persist().catch(function () {});
+      }
+    } catch (e) {}
   }
 
   function cleanCacheBustUrlParams() {
@@ -183,10 +203,13 @@
 
     // 網絡狀態即時監聽（有返訊號自動補發離線佇列 + 待同步動作 + 靜默同步）
     window.addEventListener('offline', function () {
+      clearTimeout(state.retryBackoffTimer);
       updateNetworkBanner();
       updateComposerOfflineHint();
     });
     window.addEventListener('online', function () {
+      state.retryAttemptCount = 0;
+      clearTimeout(state.retryBackoffTimer);
       updateNetworkBanner();
       updateComposerOfflineHint();
       if (state.sessionToken) {
@@ -200,6 +223,8 @@
     // 由背景切回前景時自動補發離線佇列 + 待同步動作 + 檢查網站更新
     document.addEventListener('visibilitychange', function () {
       if (document.visibilityState === 'visible') {
+        state.retryAttemptCount = 0;
+        clearTimeout(state.retryBackoffTimer);
         updateNetworkBanner();
         if (state.sessionToken && navigator.onLine) {
           if (state.outbox.length > 0) {
@@ -476,24 +501,35 @@
       state.meta = saved.meta || state.meta;
       enterApp();
 
-      // 0 秒秒開：先從本機 IndexedDB 秒讀上次快照、離線佇列與待同步動作
-      if (window.PhotoCache && window.PhotoCache.getKv) {
-        const snapshot = await window.PhotoCache.getKv(SNAPSHOT_KV_KEY);
-        if (snapshot && Array.isArray(snapshot.entries)) {
-          state.entries = snapshot.entries;
-          state.trash = Array.isArray(snapshot.trash) ? snapshot.trash : [];
-          if (snapshot.meta) {
-            state.meta = Object.assign({}, state.meta, snapshot.meta);
+      // 0 秒秒開：先從本機 IndexedDB 同時讀取快照、離線佇列與待同步動作
+      await Promise.all([
+        loadOutboxFromCache(),
+        loadPendingActionsFromCache(),
+        (async function () {
+          if (!window.PhotoCache || !window.PhotoCache.getKv) return;
+          const snapshot = await window.PhotoCache.getKv(SNAPSHOT_KV_KEY);
+          if (snapshot && Array.isArray(snapshot.entries)) {
+            state.entries = snapshot.entries;
+            state.trash = Array.isArray(snapshot.trash) ? snapshot.trash : [];
+            if (snapshot.meta) {
+              state.meta = Object.assign({}, state.meta, snapshot.meta);
+            }
           }
-          renderHeader();
-          renderAll();
-        }
-      }
-      await loadOutboxFromCache();
-      await loadPendingActionsFromCache();
-      renderOutbox();
+        })()
+      ]);
 
-      // 有訊號時先自動續傳未完成嘅貼文／設定／派心，並背景同步最新雲端資料
+      applyOptimisticPendingOverlay();
+      if (state.entries.length > 0 || state.trash.length > 0) {
+        renderHeader();
+        renderAll();
+      } else {
+        renderOutbox();
+      }
+
+      // 啟動即靜默預載推播開關狀態（入設定頁唔使再等 load）
+      refreshPushUi({ silent: true });
+
+      // 有訊號時先自動續傳未完成嘅貼文／設定／心心／續刪，並背景同步最新雲端資料
       if (navigator.onLine) {
         if (state.outbox.length > 0) {
           flushOutbox(false);
@@ -527,6 +563,7 @@
   }
 
   async function logout() {
+    clearTimeout(state.retryBackoffTimer);
     localStorage.removeItem(SESSION_KEY);
     state.sessionToken = null;
     state.user = null;
@@ -535,6 +572,13 @@
     state.outbox = [];
     state.pendingActions = [];
     state.photoDataMap = {};
+    state.outboxProgressMap = {};
+    state.purgeProgressMap = {};
+    state.lastRenderedDataSig = '';
+    state.pushSubscription = null;
+    state.pushServerSubscribed = null;
+    state.pushDeviceCount = 0;
+    state.pushStatusLoaded = false;
     state.inFlightIds.clear();
     if (state.thumbObserver) {
       state.thumbObserver.disconnect();
@@ -548,7 +592,7 @@
     renderOutbox();
     $('app-view').classList.add('hidden');
     $('login-view').classList.remove('hidden');
-    showLoginStatus('info', '已安全登出，並清空本機私密相片快取。');
+    showLoginStatus('info', '已安全登出，並清空本機私密快取。');
   }
 
   function enterApp() {
@@ -570,7 +614,7 @@
   }
 
   /* ==========================================================================
-   * Network Status, Write-Ahead Outbox & Pending Actions Queue (v3.1.0)
+   * Network Status, Unified Local-First Sync Queue & Outbox (v3.2.0)
    * ======================================================================== */
 
   function isNetworkError(err) {
@@ -579,17 +623,42 @@
     return /failed to fetch|load failed|networkerror|network request failed|abort|timeout/i.test(msg);
   }
 
+  function scheduleRetryBackoff() {
+    clearTimeout(state.retryBackoffTimer);
+    if (!navigator.onLine || !state.sessionToken) return;
+    if (state.outbox.length === 0 && state.pendingActions.length === 0) {
+      state.retryAttemptCount = 0;
+      return;
+    }
+    const delayMs = Math.min(45000, 3000 * Math.pow(2, Math.min(state.retryAttemptCount, 4)));
+    state.retryAttemptCount++;
+    state.retryBackoffTimer = setTimeout(function () {
+      if (!navigator.onLine || !state.sessionToken) return;
+      if (state.outbox.length > 0 && !state.isFlushingOutbox) {
+        flushOutbox(false);
+      }
+      if (state.pendingActions.length > 0 && !state.isFlushingActions) {
+        flushPendingActions(null);
+      }
+    }, delayMs);
+  }
+
   function updateNetworkBanner() {
     const banner = $('network-banner');
     if (!banner) return;
 
     const pendingCount = state.pendingActions.length;
+    const purgingCount = state.pendingActions.filter(function (a) { return a.type === 'purge_entry'; }).length;
 
     if (state.isFlushingOutbox || state.isFlushingActions) {
       banner.className = 'network-banner syncing';
-      banner.textContent = state.isFlushingOutbox
-        ? '⏳ 訊號已恢復，正在自動續傳未完成嘅回憶…'
-        : '⏳ 正在將本機待同步修改寫入 Google Sheet…';
+      if (state.isFlushingOutbox) {
+        banner.textContent = '⏳ 正在自動續傳未完成嘅回憶上雲端…';
+      } else if (purgingCount > 0) {
+        banner.textContent = '🗑 正在分批安全清理雲端相片（中斷重開會自動續刪）…';
+      } else {
+        banner.textContent = '⏳ 正在將本機待同步修改寫入 Google Sheet…';
+      }
       return;
     }
 
@@ -598,17 +667,23 @@
       if (state.outbox.length > 0 || pendingCount > 0) {
         const parts = [];
         if (state.outbox.length > 0) parts.push(state.outbox.length + ' 篇回憶');
-        if (pendingCount > 0) parts.push(pendingCount + ' 項設定／心心');
+        if (pendingCount > 0) parts.push(pendingCount + ' 項變更');
         banner.textContent = '✈️ 目前離線模式（' + parts.join('、') + '待有訊號自動同步）';
       } else {
-        banner.textContent = '✈️ 目前無訊號：仍可瀏覽已快取回憶，亦可先寫低新回憶稍後自動補發';
+        banner.textContent = '✈️ 目前無訊號：仍可瀏覽已快取回憶，亦可繼續操作稍後自動同步';
       }
       return;
     }
 
     if (state.outbox.length > 0) {
       banner.className = 'network-banner syncing';
-      banner.textContent = '📦 有 ' + state.outbox.length + ' 篇未完成回憶等待續傳，點「立即重試」或下拉可即刻傳送';
+      banner.textContent = '📦 有 ' + state.outbox.length + ' 篇未完成回憶等待續傳，點「立即續傳」或下拉可即刻傳送';
+      return;
+    }
+
+    if (purgingCount > 0) {
+      banner.className = 'network-banner syncing';
+      banner.textContent = '🗑 有 ' + purgingCount + ' 篇垃圾桶紀錄待繼續清理雲端相片…';
       return;
     }
 
@@ -647,6 +722,25 @@
     }
   }
 
+  function setConfigSyncPill(mode, text) {
+    const pill = $('config-sync-pill');
+    if (!pill) return;
+    clearTimeout(state.configSyncHideTimer);
+    if (!mode) {
+      pill.className = 'sync-pill hidden';
+      pill.textContent = '';
+      return;
+    }
+    pill.className = 'sync-pill ' + mode;
+    pill.textContent = text;
+    if (mode === 'saved') {
+      state.configSyncHideTimer = setTimeout(function () {
+        pill.className = 'sync-pill hidden';
+        pill.textContent = '';
+      }, 2400);
+    }
+  }
+
   async function loadPendingActionsFromCache() {
     if (!window.PhotoCache || !window.PhotoCache.getKv) {
       state.pendingActions = [];
@@ -676,6 +770,25 @@
       if (record.type === 'push_prefs' && item.type === 'push_prefs' && item.endpoint === record.endpoint) {
         return false;
       }
+      if (record.type === 'push_sub' && (item.type === 'push_sub' || item.type === 'push_unsub') && item.endpoint === record.endpoint) {
+        return false;
+      }
+      if (record.type === 'push_unsub' && (item.type === 'push_sub' || item.type === 'push_unsub' || item.type === 'push_prefs') && item.endpoint === record.endpoint) {
+        return false;
+      }
+      if (record.type === 'update_config' && item.type === 'update_config') {
+        return false;
+      }
+      if ((record.type === 'soft_delete' || record.type === 'restore') &&
+          (item.type === 'soft_delete' || item.type === 'restore') &&
+          item.entryId === record.entryId) {
+        return false;
+      }
+      if (record.type === 'purge_entry' &&
+          (item.type === 'purge_entry' || item.type === 'soft_delete' || item.type === 'restore' || item.type === 'toggle_like') &&
+          item.entryId === record.entryId) {
+        return false;
+      }
       return true;
     });
     state.pendingActions.push(record);
@@ -693,13 +806,74 @@
     }
   }
 
+  function applyConfigPayloadToLocalState(payload) {
+    if (!payload) return;
+    if (payload.coupleTitle) {
+      state.meta.coupleTitle = payload.coupleTitle;
+    }
+    if (payload.anniversaryDate !== undefined) {
+      state.meta.anniversaryDate = payload.anniversaryDate;
+    }
+    const users = (state.meta.users || []).map(function (u) { return Object.assign({}, u); });
+    if (users[0]) {
+      if (payload.user1Name) users[0].name = payload.user1Name;
+      if (payload.user1Color) users[0].color = payload.user1Color;
+    }
+    if (users[1]) {
+      if (payload.user2Name) users[1].name = payload.user2Name;
+      if (payload.user2Color) users[1].color = payload.user2Color;
+    }
+    state.meta.users = users;
+    if (state.user && state.user.email) {
+      const me = users.find(function (u) { return u.email === state.user.email.toLowerCase(); });
+      if (me) {
+        state.user = Object.assign({}, state.user, { name: me.name, color: me.color });
+      }
+    }
+  }
+
   /**
-   * 沖洗輕量待同步佇列（通知偏好 & 派心心）
-   * - push_prefs 係覆寫式（天然冪等），隨時可直接補傳。
-   * - toggle_like 會配合 bootstrapEntries 核對雲端目前狀態，只喺未一致時先呼叫 toggle_like，
-   *   即使上一次喺傳輸中途被殺 App 亦 100% 唔會重複反轉！
+   * 將尚未同步完成嘅本機樂觀動作套用到 state.entries / state.trash / state.meta，
+   * 確保即使背景重新拉取雲端資料，畫面亦唔會閃回舊狀態。
    */
-  async function flushPendingActions(bootstrapEntriesOptional) {
+  function applyOptimisticPendingOverlay() {
+    state.pendingActions.forEach(function (act) {
+      if (act.type === 'update_config' && act.payload) {
+        applyConfigPayloadToLocalState(act.payload);
+      } else if (act.type === 'soft_delete') {
+        const idx = state.entries.findIndex(function (e) { return e.id === act.entryId; });
+        if (idx !== -1) {
+          const item = state.entries.splice(idx, 1)[0];
+          if (!state.trash.some(function (t) { return t.id === item.id; })) {
+            state.trash.unshift(item);
+          }
+        }
+      } else if (act.type === 'restore') {
+        const idx = state.trash.findIndex(function (e) { return e.id === act.entryId; });
+        if (idx !== -1) {
+          const item = state.trash.splice(idx, 1)[0];
+          item.purging = false;
+          if (!state.entries.some(function (e) { return e.id === item.id; })) {
+            state.entries.unshift(item);
+          }
+          sortEntriesDesc();
+        }
+      } else if (act.type === 'purge_entry') {
+        const tItem = state.trash.find(function (e) { return e.id === act.entryId; });
+        if (tItem) {
+          tItem.purging = true;
+        }
+      }
+    });
+  }
+
+  /**
+   * 統一沖洗所有本機待同步佇列（按優先順序：設定 → 推播開關/偏好 → 軟刪/還原 → 派心 → 可續刪垃圾桶）
+   * 所有細請求均啟用 keepalive: true，即使秒閂 App 亦可由系統網絡層繼續送達；
+   * 若遇網絡中斷則原封不動保留於 IndexedDB，下次開 App／切前景／有訊號即自動續跑。
+   */
+  async function flushPendingActions(bootstrapEntriesOptional, options) {
+    const opts = options || {};
     if (state.isFlushingActions || !state.sessionToken || !navigator.onLine) return;
     if (state.pendingActions.length === 0) return;
 
@@ -707,21 +881,100 @@
     updateNetworkBanner();
 
     let needBootstrapForLikes = false;
+    let hadNetworkFailure = false;
+    let trashChanged = false;
+
+    const priorityOrder = {
+      update_config: 1,
+      push_unsub: 2,
+      push_sub: 3,
+      push_prefs: 4,
+      soft_delete: 5,
+      restore: 6,
+      toggle_like: 7,
+      purge_entry: 8
+    };
 
     try {
-      const snapshot = state.pendingActions.slice();
+      const snapshot = state.pendingActions.slice().sort(function (a, b) {
+        return (priorityOrder[a.type] || 99) - (priorityOrder[b.type] || 99);
+      });
+
       for (let i = 0; i < snapshot.length; i++) {
         const act = snapshot[i];
+        // 若該動作已被最新取代並移除，跳過
+        if (!state.pendingActions.some(function (x) { return x.id === act.id; })) continue;
+        if (opts.skipPurge && act.type === 'purge_entry') continue;
+        if (opts.onlyNonLike && (act.type === 'toggle_like' || act.type === 'purge_entry')) continue;
 
-        if (act.type === 'push_prefs') {
+        if (act.type === 'update_config') {
+          setConfigSyncPill('syncing', '⏳ 同步中…');
+          const res = await apiPost('update_config', act.payload, true, { keepalive: true });
+          if (res.ok) {
+            await removePendingAction(function (x) { return x.id === act.id; });
+            if (res.user) state.user = res.user;
+            if (res.meta) state.meta = res.meta;
+            persistSession();
+            saveSnapshotToCache();
+            renderHeader();
+            renderNextMilestoneBanner();
+            setConfigSyncPill('saved', '✅ 已同步');
+          }
+        } else if (act.type === 'push_unsub') {
+          setPushSyncPill('syncing', '⏳ 關閉同步中…');
+          const res = await apiPost('delete_push_sub', { endpoint: act.endpoint }, true, { keepalive: true });
+          if (res.ok) {
+            await removePendingAction(function (x) { return x.id === act.id; });
+            state.pushServerSubscribed = false;
+            savePushStatusCache({
+              endpoint: '',
+              subscribedThisDevice: false,
+              deviceCount: Math.max(0, (state.pushDeviceCount || 1) - 1),
+              prefs: null
+            });
+            setPushSyncPill('saved', '✅ 已關閉');
+          }
+        } else if (act.type === 'push_sub') {
+          setPushSyncPill('syncing', '⏳ 開啟同步中…');
+          const res = await apiPost('save_push_sub', {
+            subscription: act.subscription,
+            deviceLabel: act.deviceLabel,
+            prefs: act.prefs
+          }, true, { keepalive: true });
+          if (res.ok) {
+            await removePendingAction(function (x) { return x.id === act.id; });
+            state.pushServerSubscribed = true;
+            savePushStatusCache({
+              endpoint: act.endpoint,
+              subscribedThisDevice: true,
+              deviceCount: Math.max(1, state.pushDeviceCount || 1),
+              prefs: act.prefs
+            });
+            setPushSyncPill('saved', '✅ 已開啟');
+          }
+        } else if (act.type === 'push_prefs') {
           setPushSyncPill('syncing', '⏳ 同步中…');
           const res = await apiPost('update_push_prefs', {
             endpoint: act.endpoint,
             prefs: act.prefs
-          });
+          }, true, { keepalive: true });
           if (res.ok) {
             await removePendingAction(function (x) { return x.id === act.id; });
             setPushSyncPill('saved', '✅ 已同步');
+          }
+        } else if (act.type === 'soft_delete') {
+          const res = await apiPost('delete_entry', { id: act.entryId }, true, { keepalive: true });
+          if (res.ok || res.error === 'NOT_FOUND') {
+            await removePendingAction(function (x) { return x.id === act.id; });
+          }
+        } else if (act.type === 'restore') {
+          const res = await apiPost('restore_entry', { id: act.entryId }, true, { keepalive: true });
+          if (res.ok || res.error === 'NOT_FOUND' || res.error === 'PURGING_IN_PROGRESS') {
+            await removePendingAction(function (x) { return x.id === act.id; });
+            if (res.ok && res.entry) {
+              const idx = state.entries.findIndex(function (e) { return e.id === res.entry.id; });
+              if (idx !== -1) state.entries[idx] = res.entry;
+            }
           }
         } else if (act.type === 'toggle_like') {
           if (!Array.isArray(bootstrapEntriesOptional)) {
@@ -736,29 +989,190 @@
           }
           const srvLiked = (srvEntry.likedBy || []).indexOf(myEmail) !== -1;
           if (srvLiked === Boolean(act.desiredLiked)) {
-            // 上次離線／殺 App 前其實已經成功寫入雲端，直接清走佇列免重覆反轉
             await removePendingAction(function (x) { return x.id === act.id; });
           } else {
-            const likeRes = await apiPost('toggle_like', { id: act.entryId });
+            const likeRes = await apiPost('toggle_like', { id: act.entryId }, true, { keepalive: true });
             if (likeRes.ok && Array.isArray(likeRes.likedBy)) {
               srvEntry.likedBy = likeRes.likedBy;
               await removePendingAction(function (x) { return x.id === act.id; });
             }
           }
+        } else if (act.type === 'purge_entry') {
+          const purgeResult = await runPurgeEntryStepLoop(act);
+          if (purgeResult.completed) {
+            trashChanged = true;
+          } else if (purgeResult.networkError) {
+            hadNetworkFailure = true;
+          }
         }
+      }
+
+      if (!hadNetworkFailure && state.pendingActions.length === 0) {
+        state.retryAttemptCount = 0;
       }
     } catch (err) {
       if (isNetworkError(err)) {
-        const hasPendingPrefs = state.pendingActions.some(function (x) { return x.type === 'push_prefs'; });
-        if (hasPendingPrefs) setPushSyncPill('queued', '📦 待連線同步');
+        hadNetworkFailure = true;
+        if (state.pendingActions.some(function (x) { return x.type === 'push_prefs' || x.type === 'push_sub' || x.type === 'push_unsub'; })) {
+          setPushSyncPill('queued', '📦 待連線同步');
+        }
+        if (state.pendingActions.some(function (x) { return x.type === 'update_config'; })) {
+          setConfigSyncPill('queued', '📦 待連線同步');
+        }
       }
     } finally {
       state.isFlushingActions = false;
       updateNetworkBanner();
+      if (trashChanged) {
+        saveSnapshotToCache();
+        renderTrashBadge();
+        renderTrash();
+      }
     }
 
-    if (needBootstrapForLikes && !state.isSyncing && navigator.onLine) {
+    if (hadNetworkFailure) {
+      scheduleRetryBackoff();
+    }
+
+    if (needBootstrapForLikes && !opts.onlyNonLike && !state.isSyncing && navigator.onLine) {
       fetchBootstrap(false);
+    }
+  }
+
+  /**
+   * 垃圾桶逐批可續刪循環：每次向後端刪 2 張雲端相片，即時更新卡底進度條，
+   * 直到後端確認 0 張殘留並刪除 Google Sheet 紀錄才移除本地任務。
+   */
+  async function runPurgeEntryStepLoop(act) {
+    const entryId = act.entryId;
+    const trashEntry = state.trash.find(function (e) { return e.id === entryId; });
+    const initialTotal = Math.max(
+      Number(act.totalPhotos) || 0,
+      trashEntry && Array.isArray(trashEntry.photos) ? trashEntry.photos.length : 0
+    );
+
+    if (trashEntry) {
+      trashEntry.purging = true;
+    }
+
+    let remaining = trashEntry && Array.isArray(trashEntry.photos) ? trashEntry.photos.length : initialTotal;
+    const initDone = Math.max(0, initialTotal - remaining);
+    const initPct = initialTotal > 0 ? Math.max(8, Math.round((initDone / initialTotal) * 92)) : 45;
+
+    updateTrashPurgeCardProgress(entryId, {
+      active: true,
+      totalPhotos: initialTotal,
+      remainingPhotos: remaining,
+      percent: initPct,
+      label: initialTotal > 0
+        ? '正在清理雲端相片 ' + initDone + ' / ' + initialTotal + ' 張…'
+        : '正在刪除 Google Sheet 紀錄…'
+    });
+
+    try {
+      let guardLoops = 0;
+      while (guardLoops < 80) {
+        guardLoops++;
+        if (!navigator.onLine) {
+          throw new Error('Failed to fetch');
+        }
+
+        let res = await apiPost('purge_entry_step', { id: entryId, batchSize: 2 });
+
+        // 向下兼容：若後端 Code.gs 尚未部署新版 purge_entry_step，自動降級呼叫舊接口
+        if (!res.ok && res.error === 'UNKNOWN_ACTION') {
+          res = await apiPost('permanent_delete_entry', { id: entryId });
+          if (res.ok) {
+            res.done = true;
+            res.remainingPhotos = 0;
+          }
+        }
+
+        if (!res.ok) {
+          if (res.error === 'NOT_FOUND') {
+            res.done = true;
+            res.remainingPhotos = 0;
+          } else if (res.error === 'NOT_IN_TRASH') {
+            await removePendingAction(function (x) { return x.id === act.id; });
+            delete state.purgeProgressMap[entryId];
+            return { completed: false, networkError: false };
+          } else {
+            throw new Error(res.message || '清理雲端相片失敗');
+          }
+        }
+
+        if (res.done) {
+          updateTrashPurgeCardProgress(entryId, {
+            active: true,
+            totalPhotos: initialTotal,
+            remainingPhotos: 0,
+            percent: 100,
+            label: '已完成清理 ✨'
+          });
+          if (trashEntry && Array.isArray(trashEntry.photos)) {
+            trashEntry.photos.forEach(function (p) {
+              if (p.thumbId) delete state.photoDataMap[p.thumbId];
+              if (p.fullId) delete state.photoDataMap[p.fullId];
+            });
+          }
+          state.trash = state.trash.filter(function (e) { return e.id !== entryId; });
+          delete state.purgeProgressMap[entryId];
+          await removePendingAction(function (x) { return x.id === act.id; });
+          saveSnapshotToCache();
+          renderTrashBadge();
+          renderTrash();
+          return { completed: true, networkError: false };
+        }
+
+        remaining = typeof res.remainingPhotos === 'number' ? res.remainingPhotos : Math.max(0, remaining - 2);
+        if (trashEntry && Array.isArray(trashEntry.photos) && trashEntry.photos.length > remaining) {
+          trashEntry.photos = trashEntry.photos.slice(trashEntry.photos.length - remaining);
+          saveSnapshotToCache();
+        }
+
+        const doneCount = Math.max(0, initialTotal - remaining);
+        const pct = initialTotal > 0 ? Math.min(95, Math.max(10, Math.round((doneCount / initialTotal) * 95))) : 60;
+        updateTrashPurgeCardProgress(entryId, {
+          active: true,
+          totalPhotos: initialTotal,
+          remainingPhotos: remaining,
+          percent: pct,
+          label: '正在清理雲端相片 ' + doneCount + ' / ' + initialTotal + ' 張…'
+        });
+      }
+      return { completed: false, networkError: false };
+    } catch (err) {
+      const doneCount = Math.max(0, initialTotal - remaining);
+      const pct = initialTotal > 0 ? Math.min(95, Math.round((doneCount / initialTotal) * 95)) : 20;
+      updateTrashPurgeCardProgress(entryId, {
+        active: false,
+        totalPhotos: initialTotal,
+        remainingPhotos: remaining,
+        percent: pct,
+        label: initialTotal > 0
+          ? '已清理 ' + doneCount + ' / ' + initialTotal + ' 張，等待自動續刪'
+          : '等待連線繼續刪除紀錄'
+      });
+      return { completed: false, networkError: isNetworkError(err) || /DRIVE_TRASH_FAILED|PARTIAL_PURGE/i.test(String(err.message || '')) };
+    }
+  }
+
+  function updateTrashPurgeCardProgress(entryId, info) {
+    state.purgeProgressMap[entryId] = info;
+    const card = document.querySelector('.trash-card[data-trash-id="' + CSS.escape(entryId) + '"]');
+    if (!card) return;
+    const textEl = card.querySelector('.card-progress-text');
+    const pctEl = card.querySelector('.card-progress-pct');
+    const fillEl = card.querySelector('.card-progress-fill');
+    const badgeEl = card.querySelector('.purge-badge');
+    if (textEl) textEl.textContent = info.label || '';
+    if (pctEl) pctEl.textContent = Math.round(info.percent || 0) + '%';
+    if (fillEl) {
+      fillEl.style.width = Math.max(4, Math.min(100, info.percent || 0)) + '%';
+      fillEl.classList.toggle('is-active', Boolean(info.active));
+    }
+    if (badgeEl) {
+      badgeEl.textContent = info.active ? '🗑 正在分批清理雲端相片…' : '⏳ 已保留進度，待自動續刪';
     }
   }
 
@@ -787,6 +1201,63 @@
     }
     renderOutbox();
     return record;
+  }
+
+  function computeOutboxProgress(item) {
+    const live = state.outboxProgressMap[item.id];
+    if (live) return live;
+
+    const uploadedCount = (item.uploadedPhotos || []).length;
+    const remainingCount = (item.remainingPhotos || []).length;
+    const totalCount = uploadedCount + remainingCount;
+
+    if (totalCount === 0) {
+      return {
+        active: state.isFlushingOutbox,
+        percent: state.isFlushingOutbox ? 65 : 15,
+        label: state.isFlushingOutbox
+          ? '正在寫入回憶紀錄至 Google Sheet…'
+          : (navigator.onLine ? '等待寫入回憶紀錄…' : '已暫存文字，待有訊號自動發佈')
+      };
+    }
+
+    const pct = Math.round((uploadedCount / (totalCount + 0.5)) * 100);
+    if (remainingCount === 0) {
+      return {
+        active: state.isFlushingOutbox,
+        percent: 92,
+        label: state.isFlushingOutbox
+          ? '相片已全數上傳，寫入回憶紀錄中…'
+          : '已上傳 ' + uploadedCount + ' / ' + totalCount + ' 張，待完成寫入'
+      };
+    }
+
+    return {
+      active: false,
+      percent: Math.max(4, pct),
+      label: navigator.onLine
+        ? '已上傳 ' + uploadedCount + ' / ' + totalCount + ' 張 · 等待續傳'
+        : '已上傳 ' + uploadedCount + ' / ' + totalCount + ' 張 · 等待訊號續傳'
+    };
+  }
+
+  function updateOutboxCardProgress(outboxId, progressInfo) {
+    state.outboxProgressMap[outboxId] = progressInfo;
+    const card = document.querySelector('.outbox-card[data-outbox-id="' + CSS.escape(outboxId) + '"]');
+    if (!card) return;
+    const textEl = card.querySelector('.card-progress-text');
+    const pctEl = card.querySelector('.card-progress-pct');
+    const fillEl = card.querySelector('.card-progress-fill');
+    const badgeEl = card.querySelector('.outbox-badge');
+    if (textEl) textEl.textContent = progressInfo.label || '';
+    if (pctEl) pctEl.textContent = Math.round(progressInfo.percent || 0) + '%';
+    if (fillEl) {
+      fillEl.style.width = Math.max(4, Math.min(100, progressInfo.percent || 0)) + '%';
+      fillEl.classList.toggle('is-active', Boolean(progressInfo.active));
+    }
+    if (badgeEl && progressInfo.badgeText) {
+      badgeEl.textContent = progressInfo.badgeText;
+    }
   }
 
   function renderOutbox() {
@@ -828,16 +1299,17 @@
           const uploadedCount = (item.uploadedPhotos || []).length;
           const remainingCount = (item.remainingPhotos || []).length;
           const photoCount = uploadedCount + remainingCount;
-          const badgeText = state.isFlushingOutbox
+          const prog = computeOutboxProgress(item);
+          const badgeText = prog.badgeText || (state.isFlushingOutbox
             ? '↻ 正在自動續傳上雲端…'
             : (navigator.onLine
                 ? (uploadedCount > 0 && remainingCount > 0 ? '⏳ 已傳 ' + uploadedCount + '/' + photoCount + ' 張，待續傳' : '⏳ 等待重試補發')
-                : '⏳ 等待訊號自動發佈');
+                : '⏳ 等待訊號自動發佈'));
 
           return (
-            '<article class="outbox-card">' +
+            '<article class="outbox-card" data-outbox-id="' + escapeAttr(item.id) + '">' +
               '<div class="entry-meta" style="margin-bottom:0">' +
-                '<span class="outbox-badge">' + badgeText + '</span>' +
+                '<span class="outbox-badge">' + escapeHtml(badgeText) + '</span>' +
                 '<span class="entry-date">' + escapeHtml((item.date || '').replace(/-/g, ' / ')) +
                   (photoCount > 0 ? ' · 📷 ' + photoCount + ' 張' : '') + '</span>' +
               '</div>' +
@@ -851,6 +1323,15 @@
               '<div class="outbox-actions">' +
                 '<button type="button" class="btn-sm btn-primary" data-outbox-retry="' + escapeAttr(item.id) + '"' + (state.isFlushingOutbox ? ' disabled' : '') + '>立即續傳</button>' +
                 '<button type="button" class="btn-sm btn-ghost" data-outbox-delete="' + escapeAttr(item.id) + '"' + (state.isFlushingOutbox ? ' disabled' : '') + '>刪除草稿</button>' +
+              '</div>' +
+              '<div class="card-progress-wrap">' +
+                '<div class="card-progress-row">' +
+                  '<span class="card-progress-text">' + escapeHtml(prog.label) + '</span>' +
+                  '<span class="card-progress-pct">' + Math.round(prog.percent) + '%</span>' +
+                '</div>' +
+                '<div class="card-progress-track">' +
+                  '<div class="card-progress-fill' + (prog.active ? ' is-active' : '') + '" style="width:' + Math.max(4, Math.min(100, Math.round(prog.percent))) + '%"></div>' +
+                '</div>' +
               '</div>' +
             '</article>'
           );
@@ -875,6 +1356,7 @@
     if (window.PhotoCache && window.PhotoCache.deleteOutboxItem) {
       await window.PhotoCache.deleteOutboxItem(outboxId);
     }
+    delete state.outboxProgressMap[outboxId];
     state.outbox = state.outbox.filter(function (x) { return x.id !== outboxId; });
     renderOutbox();
     showToast('已刪除離線草稿');
@@ -895,6 +1377,7 @@
     renderOutbox();
 
     let sentCount = 0;
+    let hadNetErr = false;
     const queue = state.outbox.slice().reverse(); // 先入先出順序續傳
 
     try {
@@ -902,11 +1385,22 @@
         const item = queue[q];
         const uploadedPhotos = (item.uploadedPhotos || []).slice();
         const remaining = (item.remainingPhotos || []).slice();
+        const totalPhotos = uploadedPhotos.length + remaining.length;
 
-        // 逐張續傳未完成上傳嘅相片，每完成一張即保存進度避免斷線／殺 App 重複上傳
+        // 逐張續傳未完成上傳嘅相片，每完成一張即保存進度＋即時推進卡底進度條
         while (remaining.length > 0) {
           const prepared = remaining[0];
+          const doneBefore = uploadedPhotos.length;
+          const startPct = Math.max(8, Math.round(((doneBefore + 0.25) / (totalPhotos + 0.6)) * 100));
+          updateOutboxCardProgress(item.id, {
+            active: true,
+            percent: startPct,
+            badgeText: '↻ 續傳相片中 (' + (doneBefore + 1) + '/' + totalPhotos + ')',
+            label: '正在上傳第 ' + (doneBefore + 1) + ' / ' + totalPhotos + ' 張相片…'
+          });
+
           const uploadRes = await apiPost('upload_photo', {
+            photoClientId: prepared.photoClientId || (item.id + '_p_' + doneBefore),
             fileName: prepared.fileName,
             mimeType: prepared.mimeType,
             fullBase64: prepared.fullDataUrl,
@@ -926,9 +1420,26 @@
           if (window.PhotoCache && window.PhotoCache.putOutboxItem) {
             await window.PhotoCache.putOutboxItem(item);
           }
+
+          const doneAfter = uploadedPhotos.length;
+          const afterPct = Math.min(92, Math.round((doneAfter / (totalPhotos + 0.6)) * 100));
+          updateOutboxCardProgress(item.id, {
+            active: true,
+            percent: afterPct,
+            badgeText: '↻ 已傳 ' + doneAfter + '/' + totalPhotos + ' 張…',
+            label: '已完成上傳 ' + doneAfter + ' / ' + totalPhotos + ' 張相片'
+          });
         }
 
+        updateOutboxCardProgress(item.id, {
+          active: true,
+          percent: 94,
+          badgeText: '↻ 正在寫入 Google Sheet…',
+          label: '正在寫入回憶紀錄至 Google Sheet…'
+        });
+
         const payload = {
+          clientRequestId: item.id,
           date: item.date,
           location: item.location || '',
           title: item.title || '',
@@ -950,15 +1461,23 @@
           throw new Error(saveRes.message || '補發紀錄失敗');
         }
 
+        updateOutboxCardProgress(item.id, {
+          active: true,
+          percent: 100,
+          badgeText: '✅ 續傳完成！',
+          label: '已同步至雲端 ✨'
+        });
+
         if (window.PhotoCache && window.PhotoCache.deleteOutboxItem) {
           await window.PhotoCache.deleteOutboxItem(item.id);
         }
+        delete state.outboxProgressMap[item.id];
         state.outbox = state.outbox.filter(function (x) { return x.id !== item.id; });
 
         if (item.editingId) {
           const idx = state.entries.findIndex(function (e) { return e.id === item.editingId; });
           if (idx !== -1) state.entries[idx] = saveRes.entry;
-        } else {
+        } else if (!state.entries.some(function (e) { return e.id === saveRes.entry.id; })) {
           state.entries.unshift(saveRes.entry);
         }
         sortEntriesDesc();
@@ -967,16 +1486,27 @@
       }
 
       if (sentCount > 0) {
+        state.retryAttemptCount = 0;
+        state.lastRenderedDataSig = '';
         renderAll();
         showToast('✨ 已自動續傳 ' + sentCount + ' 篇回憶上雲端！');
       }
     } catch (err) {
+      hadNetErr = isNetworkError(err);
+      // 將未完成卡進度切回待續傳狀態
+      state.outbox.forEach(function (item) {
+        delete state.outboxProgressMap[item.id];
+      });
       if (isManual) {
-        showToast(isNetworkError(err) ? '訊號仍不穩定，已保留喺佇列稍後重試' : ('補發失敗：' + err.message));
+        showToast(hadNetErr ? '訊號仍不穩定，已保留喺佇列稍後自動續傳' : ('補發失敗：' + err.message));
       }
     } finally {
       state.isFlushingOutbox = false;
       renderOutbox();
+    }
+
+    if (hadNetErr) {
+      scheduleRetryBackoff();
     }
   }
 
@@ -988,22 +1518,28 @@
   }
 
   /* ==========================================================================
-   * Backend API Client
+   * Backend API Client (Supports keepalive for Small Mutations)
    * ======================================================================== */
 
-  async function apiPost(action, payload, requireAuth) {
+  async function apiPost(action, payload, requireAuth, opts) {
     const body = Object.assign({ action: action }, payload || {});
     if (requireAuth !== false) {
       body.sessionToken = state.sessionToken;
     }
 
-    const res = await fetch(cfg.GAS_API_URL, {
+    const bodyStr = JSON.stringify(body);
+    const fetchOpts = {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify(body),
+      body: bodyStr,
       redirect: 'follow'
-    });
+    };
+    // 細型請求（<60KB）啟用 keepalive，即使撳完即刻滑走殺 App 系統網絡層仍會送埋出去
+    if (opts && opts.keepalive && bodyStr.length < 60000) {
+      fetchOpts.keepalive = true;
+    }
 
+    const res = await fetch(cfg.GAS_API_URL, fetchOpts);
     const text = await res.text();
     let json;
     try {
@@ -1019,6 +1555,21 @@
     }
 
     return json;
+  }
+
+  function computeDataSignature(entries, trash, meta) {
+    try {
+      const eSig = (entries || []).map(function (e) {
+        return e.id + '|' + (e.updatedAt || '') + '|' + ((e.likedBy || []).length) + '|' + ((e.photos || []).length);
+      }).join(',');
+      const tSig = (trash || []).map(function (t) {
+        return t.id + '|' + (t.updatedAt || '') + '|' + (t.purging ? 'P' : 'T') + '|' + ((t.photos || []).length);
+      }).join(',');
+      const mSig = [meta.coupleTitle, meta.anniversaryDate, JSON.stringify(meta.users || [])].join('|');
+      return eSig + '##' + tSig + '##' + mSig;
+    } catch (e) {
+      return String(Date.now());
+    }
   }
 
   async function fetchBootstrap(showToastMsg) {
@@ -1043,9 +1594,12 @@
         '</div>';
     }
     try {
-      // 先補傳通知偏好等冪等設定，確保設定頁唔會讀返舊值
-      if (state.pendingActions.some(function (a) { return a.type === 'push_prefs'; })) {
-        await flushPendingActions(null);
+      // 1. 先補傳設定、推播訂閱／偏好、軟刪、還原等非派心動作，確保 get_bootstrap 讀到最新雲端狀態
+      const hasPreBootstrapActs = state.pendingActions.some(function (a) {
+        return a.type !== 'toggle_like' && a.type !== 'purge_entry';
+      });
+      if (hasPreBootstrapActs) {
+        await flushPendingActions(null, { onlyNonLike: true });
       }
 
       const res = await apiPost('get_bootstrap', {});
@@ -1057,18 +1611,59 @@
       state.meta = res.meta || state.meta;
 
       const serverEntries = res.entries || [];
-      // 喺覆蓋畫面之前，先核對並補傳任何未完成嘅「派心心」動作（保證冪等零反轉）
+      const serverTrash = Array.isArray(res.trash) ? res.trash : [];
+
+      // 2. 喺覆蓋畫面之前，核對並補傳任何未完成嘅「派心心」動作（冪等零反轉）
       if (state.pendingActions.some(function (a) { return a.type === 'toggle_like'; })) {
-        await flushPendingActions(serverEntries);
+        await flushPendingActions(serverEntries, { skipPurge: true });
       }
 
       state.entries = serverEntries;
-      state.trash = Array.isArray(res.trash) ? res.trash : [];
+      state.trash = serverTrash;
+
+      // 3. 若同步期間用戶剛操作咗未完成嘅樂觀變更，重新疊加免畫面閃回舊值
+      applyOptimisticPendingOverlay();
+
+      // 4. 偵測雲端有冇上次中斷留低嘅 PURGING 垃圾桶紀錄（即使由另一部機中斷，開 App 即自動續刪）
+      for (let t = 0; t < state.trash.length; t++) {
+        const tEntry = state.trash[t];
+        if (tEntry.purging && !state.pendingActions.some(function (a) { return a.type === 'purge_entry' && a.entryId === tEntry.id; })) {
+          await upsertPendingAction({
+            type: 'purge_entry',
+            entryId: tEntry.id,
+            totalPhotos: Array.isArray(tEntry.photos) ? tEntry.photos.length : 0
+          });
+        }
+      }
+
       persistSession();
       saveSnapshotToCache();
       renderHeader();
-      renderAll();
+
+      const nextSig = computeDataSignature(state.entries, state.trash, state.meta);
+      const timelineEmptyDom = !$('timeline-list') || $('timeline-list').children.length === 0 || !!$('timeline-list').querySelector('.empty-state');
+      if (nextSig !== state.lastRenderedDataSig || timelineEmptyDom) {
+        state.lastRenderedDataSig = nextSig;
+        renderAll();
+      } else {
+        renderTrashBadge();
+        renderOutbox();
+        loadVisibleThumbnails();
+        if (state.activeTab === 'settings') {
+          populateSettingsForm();
+          renderNextMilestoneBanner();
+        }
+      }
+
+      // 靜默刷新推播狀態（首次已預載則保持最新）
+      refreshPushUi({ silent: true });
       maybeShowPushWelcomePrompt();
+
+      // 若有待續刪嘅垃圾桶任務，非阻斷喺背景自動開跑
+      if (state.pendingActions.some(function (a) { return a.type === 'purge_entry'; })) {
+        setTimeout(function () { flushPendingActions(null); }, 120);
+      }
+
       if (showToastMsg) showToast('已同步最新內容 ✨');
     } catch (err) {
       if (state.sessionToken) {
@@ -1511,14 +2106,15 @@
     if (cached) {
       return '<img class="photo-img" data-private-id="' + escapeAttr(fileId) + '" src="' + cached + '" alt="' + escapeAttr(alt) + '" />';
     }
+    // 重要：不可用 display:none (.hidden)，否則 iOS Safari IntersectionObserver 永遠唔會觸發！
     return (
       '<div class="photo-skeleton" data-skeleton-for="' + escapeAttr(fileId) + '">載入中…</div>' +
-      '<img class="photo-img hidden" data-private-id="' + escapeAttr(fileId) + '" alt="' + escapeAttr(alt) + '" />'
+      '<img class="photo-img is-loading" data-private-id="' + escapeAttr(fileId) + '" alt="' + escapeAttr(alt) + '" />'
     );
   }
 
   /* ==========================================================================
-   * Trash Panel (#7 — Restore & Permanent Delete Sheet + Drive)
+   * Trash Panel (#7 — Optimistic Restore & Resumable Leak-Free Purge)
    * ======================================================================== */
 
   function renderTrash() {
@@ -1539,10 +2135,26 @@
     list.innerHTML = state.trash.map(function (entry) {
       const author = resolveUserDisplay(entry.authorEmail, entry.authorName);
       const photoCount = (entry.photos || []).length;
+      const pendingPurge = state.pendingActions.find(function (a) {
+        return a.type === 'purge_entry' && a.entryId === entry.id;
+      });
+      const isPurging = Boolean(entry.purging || pendingPurge || state.purgeProgressMap[entry.id]);
+      const prog = state.purgeProgressMap[entry.id] || (isPurging ? {
+        active: state.isFlushingActions && navigator.onLine,
+        totalPhotos: pendingPurge ? Math.max(pendingPurge.totalPhotos || 0, photoCount) : photoCount,
+        remainingPhotos: photoCount,
+        percent: photoCount > 0 ? 12 : 35,
+        label: photoCount > 0
+          ? (navigator.onLine ? '剩餘 ' + photoCount + ' 張雲端相待續刪…' : '剩餘 ' + photoCount + ' 張相 · 等待訊號自動續刪')
+          : '等待清理 Google Sheet 紀錄…'
+      } : null);
+
       return (
-        '<article class="trash-card">' +
+        '<article class="trash-card' + (isPurging ? ' is-purging' : '') + '" data-trash-id="' + escapeAttr(entry.id) + '">' +
           '<div class="entry-meta" style="margin-bottom:0">' +
-            '<span class="entry-date">' + escapeHtml(entry.date.replace(/-/g, ' / ')) + '</span>' +
+            (isPurging
+              ? '<span class="purge-badge">' + (prog && prog.active ? '🗑 正在分批清理雲端相片…' : '⏳ 已保留進度，待自動續刪') + '</span>'
+              : '<span class="entry-date">' + escapeHtml(entry.date.replace(/-/g, ' / ')) + '</span>') +
             '<span class="entry-author">' +
               '<span class="user-dot" style="background:' + escapeAttr(author.color) + '"></span>' +
               '<span>' + escapeHtml(author.name) + '</span>' +
@@ -1552,9 +2164,22 @@
           '<h3 class="trash-card-title">' + escapeHtml(entry.title || '（無標題紀錄）') + '</h3>' +
           (entry.content ? '<p class="trash-card-excerpt">' + escapeHtml(entry.content) + '</p>' : '') +
           '<div class="trash-card-actions">' +
-            '<button type="button" class="btn-md btn-secondary" data-trash-restore="' + escapeAttr(entry.id) + '">↩ 還原紀錄</button>' +
-            '<button type="button" class="btn-md btn-danger-soft" data-trash-purge="' + escapeAttr(entry.id) + '">🗑 永久刪除</button>' +
+            (isPurging
+              ? '<button type="button" class="btn-md btn-danger-soft" data-trash-resume-purge="' + escapeAttr(entry.id) + '"' + (prog && prog.active ? ' disabled' : '') + '>↻ 立即續刪</button>'
+              : ('<button type="button" class="btn-md btn-secondary" data-trash-restore="' + escapeAttr(entry.id) + '">↩ 還原紀錄</button>' +
+                 '<button type="button" class="btn-md btn-danger-soft" data-trash-purge="' + escapeAttr(entry.id) + '">🗑 永久刪除</button>')) +
           '</div>' +
+          (isPurging && prog
+            ? '<div class="card-progress-wrap">' +
+                '<div class="card-progress-row">' +
+                  '<span class="card-progress-text">' + escapeHtml(prog.label) + '</span>' +
+                  '<span class="card-progress-pct">' + Math.round(prog.percent || 0) + '%</span>' +
+                '</div>' +
+                '<div class="card-progress-track">' +
+                  '<div class="card-progress-fill danger' + (prog.active ? ' is-active' : '') + '" style="width:' + Math.max(4, Math.min(100, Math.round(prog.percent || 0))) + '%"></div>' +
+                '</div>' +
+              '</div>'
+            : '') +
         '</article>'
       );
     }).join('');
@@ -1569,89 +2194,129 @@
         confirmPermanentDelete(btn.getAttribute('data-trash-purge'));
       });
     });
+    list.querySelectorAll('[data-trash-resume-purge]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        resumeTrashPurge(btn.getAttribute('data-trash-resume-purge'));
+      });
+    });
   }
 
   async function restoreFromTrash(entryId) {
-    showLoading('正在還原回憶…', '同步更新 Google Sheet 中（請勿關閉 App）');
-    try {
-      const res = await apiPost('restore_entry', { id: entryId });
-      hideLoading();
-      if (!res.ok) {
-        showToast(res.message || '還原失敗');
-        return;
-      }
-      state.trash = state.trash.filter(function (e) { return e.id !== entryId; });
-      if (res.entry) {
-        state.entries.unshift(res.entry);
-        sortEntriesDesc();
-      }
-      saveSnapshotToCache();
-      renderAll();
-      showToast('已還原至時間軸 ✨');
-    } catch (err) {
-      hideLoading();
-      showToast('還原失敗：' + err.message);
+    const entry = state.trash.find(function (e) { return e.id === entryId; });
+    if (!entry) return;
+    if (entry.purging) {
+      showToast('此紀錄正在永久清理雲端相片，無法還原');
+      return;
     }
+
+    // 樂觀即時還原至時間軸 + 寫入本機待同步佇列（秒閂 App 或離線重開都會自動完成）
+    state.trash = state.trash.filter(function (e) { return e.id !== entryId; });
+    if (!state.entries.some(function (e) { return e.id === entry.id; })) {
+      state.entries.unshift(entry);
+    }
+    sortEntriesDesc();
+    state.lastRenderedDataSig = '';
+    saveSnapshotToCache();
+    renderAll();
+
+    await upsertPendingAction({ type: 'restore', entryId: entryId });
+    if (!navigator.onLine) {
+      showToast('📦 已還原至時間軸，有訊號即自動同步');
+      return;
+    }
+    showToast('已還原至時間軸 ✨');
+    flushPendingActions(null);
   }
 
   async function confirmPermanentDelete(entryId) {
     const entry = state.trash.find(function (e) { return e.id === entryId; });
-    const photoCount = entry && entry.photos ? entry.photos.length : 0;
+    if (!entry) return;
+    const photoCount = entry.photos ? entry.photos.length : 0;
     const msg = photoCount > 0
-      ? '⚠️ 確定要永久刪除這篇紀錄嗎？\n\n將會：\n1. 從 Google Sheet 永久刪除此行紀錄\n2. 將對應的 ' + photoCount + ' 張雲端相片（原圖及縮圖）移入 Google Drive 垃圾桶\n\n此動作無法在網頁內復原。'
+      ? '⚠️ 確定要永久刪除這篇紀錄嗎？\n\n將會分批把 ' + photoCount + ' 張雲端相片（原圖及縮圖）移入 Google Drive 垃圾桶，全部清理完成後才刪除 Google Sheet 紀錄。\n\n即使中途閂 App 或斷線，下次打開都會自動續刪，絕不留殘餘檔案！'
       : '⚠️ 確定要從 Google Sheet 永久刪除這篇紀錄嗎？此動作無法復原。';
 
     if (!window.confirm(msg)) return;
 
-    showLoading('正在永久刪除…', '正在移除 Google Sheet 紀錄與雲端相片（請勿關閉 App）');
-    try {
-      const res = await apiPost('permanent_delete_entry', { id: entryId });
-      hideLoading();
-      if (!res.ok) {
-        showToast(res.message || '永久刪除失敗');
-        return;
-      }
-      if (entry && entry.photos) {
-        entry.photos.forEach(function (p) {
-          delete state.photoDataMap[p.thumbId];
-          delete state.photoDataMap[p.fullId];
-        });
-      }
-      state.trash = state.trash.filter(function (e) { return e.id !== entryId; });
-      saveSnapshotToCache();
-      renderAll();
-      showToast('已徹底刪除紀錄與對應雲端相片');
-    } catch (err) {
-      hideLoading();
-      showToast('永久刪除失敗：' + err.message);
+    entry.purging = true;
+    state.purgeProgressMap[entryId] = {
+      active: navigator.onLine,
+      totalPhotos: photoCount,
+      remainingPhotos: photoCount,
+      percent: photoCount > 0 ? 8 : 35,
+      label: photoCount > 0
+        ? (navigator.onLine ? '準備分批清理 ' + photoCount + ' 張雲端相片…' : '已加入續刪佇列，等待訊號清理 ' + photoCount + ' 張相')
+        : (navigator.onLine ? '正在刪除 Google Sheet 紀錄…' : '已加入佇列，等待訊號刪除紀錄')
+    };
+
+    await upsertPendingAction({
+      type: 'purge_entry',
+      entryId: entryId,
+      totalPhotos: photoCount
+    });
+    saveSnapshotToCache();
+    renderTrash();
+
+    if (!navigator.onLine) {
+      showToast('📦 已加入可續刪佇列，有返訊號即時自動清理 ✈️');
+      return;
     }
+    showToast('🗑 開始分批安全清理雲端相片…');
+    flushPendingActions(null);
+  }
+
+  async function resumeTrashPurge(entryId) {
+    const entry = state.trash.find(function (e) { return e.id === entryId; });
+    const photoCount = entry && entry.photos ? entry.photos.length : 0;
+    if (!state.pendingActions.some(function (a) { return a.type === 'purge_entry' && a.entryId === entryId; })) {
+      await upsertPendingAction({ type: 'purge_entry', entryId: entryId, totalPhotos: photoCount });
+    }
+    if (!navigator.onLine) {
+      showToast('目前無網絡連線，有訊號即自動續刪 ✈️');
+      return;
+    }
+    flushPendingActions(null);
   }
 
   async function confirmEmptyTrash() {
     if (state.trash.length === 0) return;
-    if (!window.confirm('⚠️ 確定要清空整個垃圾桶（共 ' + state.trash.length + ' 篇）嗎？\n\n所有垃圾桶內的 Google Sheet 紀錄及對應雲端相片都會被永久刪除！')) {
+    if (!window.confirm('⚠️ 確定要清空整個垃圾桶（共 ' + state.trash.length + ' 篇）嗎？\n\n系統會逐篇分批清理所有雲端相片，每篇清晒先刪除 Google Sheet 紀錄，中途閂 App 重開亦會自動續刪！')) {
       return;
     }
-    showLoading('正在清空垃圾桶…', '正在清理 Google Sheet 與雲端相片（請勿關閉 App）');
-    try {
-      const res = await apiPost('empty_trash', {});
-      hideLoading();
-      if (!res.ok) {
-        showToast(res.message || '清空失敗');
-        return;
+
+    for (let i = 0; i < state.trash.length; i++) {
+      const entry = state.trash[i];
+      const photoCount = entry.photos ? entry.photos.length : 0;
+      entry.purging = true;
+      if (!state.purgeProgressMap[entry.id]) {
+        state.purgeProgressMap[entry.id] = {
+          active: navigator.onLine,
+          totalPhotos: photoCount,
+          remainingPhotos: photoCount,
+          percent: 6,
+          label: photoCount > 0 ? '排隊清理 ' + photoCount + ' 張雲端相片…' : '排隊刪除 Google Sheet 紀錄…'
+        };
       }
-      state.trash = [];
-      saveSnapshotToCache();
-      renderAll();
-      showToast('已清空垃圾桶（共移除 ' + (res.deletedEntries || 0) + ' 篇紀錄）');
-    } catch (err) {
-      hideLoading();
-      showToast('清空失敗：' + err.message);
+      await upsertPendingAction({
+        type: 'purge_entry',
+        entryId: entry.id,
+        totalPhotos: photoCount
+      });
     }
+
+    saveSnapshotToCache();
+    renderTrash();
+
+    if (!navigator.onLine) {
+      showToast('📦 已全部加入可續刪佇列，有訊號即時自動清理 ✈️');
+      return;
+    }
+    showToast('🗑 開始逐篇安全清理垃圾桶…');
+    flushPendingActions(null);
   }
 
   /* ==========================================================================
-   * Settings Panel (#2 Cache Clear & #8 Config Sheet Editor)
+   * Settings Panel (#2 Cache Clear & #8 Optimistic Config Sheet Editor)
    * ======================================================================== */
 
   function renderPresetColors() {
@@ -1695,6 +2360,11 @@
     if (state.user) {
       $('settings-account-desc').textContent = '目前登入：' + state.user.name + '（' + state.user.email + '）';
     }
+
+    const hasPendingCfg = state.pendingActions.some(function (a) { return a.type === 'update_config'; });
+    if (hasPendingCfg) {
+      setConfigSyncPill(navigator.onLine ? 'syncing' : 'queued', navigator.onLine ? '⏳ 同步中…' : '📦 待連線同步');
+    }
   }
 
   async function saveSettingsConfig() {
@@ -1710,33 +2380,35 @@
       return;
     }
 
-    showLoading('正在儲存設定…', '同步寫入 Google Sheet Config 分頁（請勿關閉 App）');
-    try {
-      const res = await apiPost('update_config', {
-        coupleTitle: coupleTitle,
-        anniversaryDate: anniversaryDate,
-        user1Name: user1Name,
-        user1Color: user1Color,
-        user2Name: user2Name,
-        user2Color: user2Color
-      });
-      hideLoading();
-      if (!res.ok) {
-        showToast(res.message || '儲存設定失敗');
-        return;
-      }
-      state.user = res.user || state.user;
-      state.meta = res.meta || state.meta;
-      persistSession();
-      saveSnapshotToCache();
-      renderHeader();
-      renderAll();
-      renderNextMilestoneBanner();
-      showToast('設定已更新並寫入 Google Sheet ✨');
-    } catch (err) {
-      hideLoading();
-      showToast('儲存失敗：' + err.message);
+    const payload = {
+      coupleTitle: coupleTitle,
+      anniversaryDate: anniversaryDate,
+      user1Name: user1Name,
+      user1Color: user1Color,
+      user2Name: user2Name,
+      user2Color: user2Color
+    };
+
+    // 方案 B 統一升級：0.01 秒即時更新介面＋落盤本機佇列＋keepalive 背景同步
+    applyConfigPayloadToLocalState(payload);
+    state.lastRenderedDataSig = '';
+    persistSession();
+    saveSnapshotToCache();
+    renderHeader();
+    renderAll();
+    renderNextMilestoneBanner();
+
+    await upsertPendingAction({ type: 'update_config', payload: payload });
+
+    if (!navigator.onLine) {
+      setConfigSyncPill('queued', '📦 待連線同步');
+      showToast('已套用設定並暫存，有返訊號即時寫入 Google Sheet ✈️');
+      return;
     }
+
+    setConfigSyncPill('syncing', '⏳ 儲存中…');
+    showToast('已更新設定 ✨（背景同步至 Google Sheet）');
+    flushPendingActions(null);
   }
 
   /* ==========================================================================
@@ -1868,7 +2540,38 @@
     $('push-pref-discreet').checked = Boolean(prefs.discreetPreview);
   }
 
-  async function refreshPushUi() {
+  function savePushStatusCache(data) {
+    if (!window.PhotoCache || !window.PhotoCache.setKv) return;
+    try {
+      window.PhotoCache.setKv(PUSH_STATUS_CACHE_KV_KEY, Object.assign({ updatedAt: Date.now() }, data || {}));
+    } catch (e) {}
+  }
+
+  function renderPushCardUi(isOn, deviceCount, subtitleOverride) {
+    const statusEl = $('push-status-text');
+    const prefsGroup = $('push-prefs-group');
+    const toggleBtn = $('push-toggle-btn');
+    const testBtn = $('push-test-btn');
+    if (!statusEl || !prefsGroup || !toggleBtn || !testBtn) return;
+
+    toggleBtn.disabled = false;
+    if (isOn) {
+      statusEl.textContent = subtitleOverride || ('✅ 本裝置已開啟原生手機通知（帳號共 ' + Math.max(1, deviceCount || 1) + ' 部裝置接收中）。');
+      prefsGroup.classList.remove('hidden');
+      testBtn.classList.toggle('hidden', !state.devToolsUnlocked);
+      toggleBtn.className = 'btn-lg btn-danger-outline';
+      toggleBtn.textContent = '關閉本裝置手機通知';
+    } else {
+      statusEl.textContent = subtitleOverride || '尚未於本裝置開啟通知。開啟後，對方寫新回憶、派心心或紀念日當日／提前 7 日 & 1 日都會直接彈系統通知！';
+      prefsGroup.classList.add('hidden');
+      testBtn.classList.add('hidden');
+      toggleBtn.className = 'btn-lg btn-primary';
+      toggleBtn.textContent = '🔔 開啟本裝置手機通知';
+    }
+  }
+
+  async function refreshPushUi(options) {
+    const opts = options || {};
     const statusEl = $('push-status-text');
     const prefsGroup = $('push-prefs-group');
     const toggleBtn = $('push-toggle-btn');
@@ -1897,16 +2600,19 @@
     }
 
     if (!state.meta.pushEnabled || !state.meta.vapidPublicKey) {
-      statusEl.textContent = '⚙️ 後端尚未填好 Cloudflare Worker 推播設定，請依照 PUSH_SETUP_GUIDE.md 完成後按右上角 ↻ 同步。';
-      prefsGroup.classList.add('hidden');
-      testBtn.classList.add('hidden');
-      toggleBtn.disabled = true;
-      toggleBtn.className = 'btn-lg btn-secondary';
-      toggleBtn.textContent = '等待完成推播後端設定';
+      if (!opts.silent) {
+        statusEl.textContent = '⚙️ 後端尚未填好 Cloudflare Worker 推播設定，請依照 PUSH_SETUP_GUIDE.md 完成後按右上角 ↻ 同步。';
+        prefsGroup.classList.add('hidden');
+        testBtn.classList.add('hidden');
+        toggleBtn.disabled = true;
+        toggleBtn.className = 'btn-lg btn-secondary';
+        toggleBtn.textContent = '等待完成推播後端設定';
+      }
       return;
     }
 
-    toggleBtn.disabled = false;
+    if (state.isRefreshingPush && opts.silent) return;
+    state.isRefreshingPush = true;
 
     try {
       const reg = state.swRegistration || await registerServiceWorker();
@@ -1914,6 +2620,7 @@
       state.pushSubscription = sub;
 
       if (Notification.permission === 'denied') {
+        state.pushServerSubscribed = false;
         statusEl.textContent = '⛔ 你曾拒絕此網站的通知權限，請到手機「設定 → 通知 → Log Book」重新開啟。';
         prefsGroup.classList.add('hidden');
         testBtn.classList.add('hidden');
@@ -1923,46 +2630,98 @@
         return;
       }
 
-      // 方案 B：先秒讀本機快取的通知偏好（即使剛改完即閂 App 重開亦絕不打回原形）
+      // 1. 0 毫秒即時套用本機快取嘅通知狀態與偏好（一入設定頁即睇到，唔使等網路）
+      if (window.PhotoCache && window.PhotoCache.getKv) {
+        const [cachedStatus, cachedPref] = await Promise.all([
+          window.PhotoCache.getKv(PUSH_STATUS_CACHE_KV_KEY),
+          window.PhotoCache.getKv(PUSH_PREFS_CACHE_KV_KEY)
+        ]);
+        if (cachedPref && sub && cachedPref.endpoint === sub.endpoint && cachedPref.prefs) {
+          applyPushPrefsToUi(cachedPref.prefs);
+        } else if (cachedStatus && cachedStatus.prefs) {
+          applyPushPrefsToUi(cachedStatus.prefs);
+        }
+        if (cachedStatus && typeof cachedStatus.subscribedThisDevice === 'boolean') {
+          const cachedOn = Boolean(sub && cachedStatus.subscribedThisDevice && (!cachedStatus.endpoint || cachedStatus.endpoint === sub.endpoint));
+          if (state.pushServerSubscribed === null) {
+            state.pushServerSubscribed = cachedOn;
+            state.pushDeviceCount = cachedStatus.deviceCount || (cachedOn ? 1 : 0);
+          }
+          renderPushCardUi(Boolean(sub && state.pushServerSubscribed), state.pushDeviceCount);
+        }
+      }
+
+      // 2. 檢查待同步佇列（push_unsub / push_sub / push_prefs），以本機最新意圖為準
+      const pendingUnsub = state.pendingActions.find(function (a) {
+        return a.type === 'push_unsub' && (!sub || a.endpoint === sub.endpoint);
+      });
+      const pendingSub = sub ? state.pendingActions.find(function (a) {
+        return a.type === 'push_sub' && a.endpoint === sub.endpoint;
+      }) : null;
       const pendingPrefAct = sub ? state.pendingActions.find(function (a) {
         return a.type === 'push_prefs' && a.endpoint === sub.endpoint;
       }) : null;
 
-      if (sub && window.PhotoCache && window.PhotoCache.getKv) {
-        const cachedPref = await window.PhotoCache.getKv(PUSH_PREFS_CACHE_KV_KEY);
-        if (cachedPref && cachedPref.endpoint === sub.endpoint && cachedPref.prefs) {
-          applyPushPrefsToUi(cachedPref.prefs);
+      if (pendingPrefAct) {
+        applyPushPrefsToUi(pendingPrefAct.prefs);
+      }
+
+      if (pendingUnsub) {
+        // 若上次關閉通知未完全清走本機訂閱，先完成本機退訂並顯示已關閉
+        if (sub) {
+          try { await sub.unsubscribe(); } catch (e) {}
+          state.pushSubscription = null;
         }
+        state.pushServerSubscribed = false;
+        renderPushCardUi(false, 0);
+        if (navigator.onLine) {
+          setPushSyncPill('syncing', '⏳ 補傳關閉中…');
+          await flushPendingActions(null, { onlyNonLike: true });
+        } else {
+          setPushSyncPill('queued', '📦 待連線同步');
+        }
+        return;
+      }
+
+      if (pendingSub) {
+        state.pushServerSubscribed = true;
+        if (pendingSub.prefs) applyPushPrefsToUi(pendingSub.prefs);
+        renderPushCardUi(true, Math.max(1, state.pushDeviceCount || 1));
+        if (navigator.onLine) {
+          setPushSyncPill('syncing', '⏳ 補傳開啟中…');
+          await flushPendingActions(null, { onlyNonLike: true });
+        } else {
+          setPushSyncPill('queued', '📦 待連線同步');
+        }
+        return;
       }
 
       if (pendingPrefAct) {
-        applyPushPrefsToUi(pendingPrefAct.prefs);
         if (navigator.onLine) {
           setPushSyncPill('syncing', '⏳ 補傳設定中…');
-          await flushPendingActions(null);
+          await flushPendingActions(null, { onlyNonLike: true });
         } else {
           setPushSyncPill('queued', '📦 待連線同步');
         }
       }
 
       if (!navigator.onLine) {
-        if (sub) {
-          statusEl.textContent = '✅ 本裝置已開啟原生手機通知（離線顯示本機設定）。';
-          prefsGroup.classList.remove('hidden');
-          testBtn.classList.add('hidden');
-          toggleBtn.className = 'btn-lg btn-danger-outline';
-          toggleBtn.textContent = '關閉本裝置手機通知';
-        } else {
-          statusEl.textContent = '✈️ 目前無訊號，連上網後即可設定手機通知。';
-        }
+        const offlineOn = Boolean(sub && state.pushServerSubscribed !== false);
+        renderPushCardUi(
+          offlineOn,
+          state.pushDeviceCount || 1,
+          offlineOn
+            ? '✅ 本裝置已開啟原生手機通知（離線顯示本機設定）。'
+            : '✈️ 目前無訊號，連上網後即可設定手機通知。'
+        );
         return;
       }
 
       const res = await apiPost('get_push_status', { endpoint: sub ? sub.endpoint : '' });
-      const stillPending = sub && state.pendingActions.some(function (a) {
+      const stillPendingPref = sub && state.pendingActions.some(function (a) {
         return a.type === 'push_prefs' && a.endpoint === sub.endpoint;
       });
-      if (res.ok && res.prefs && !stillPending) {
+      if (res.ok && res.prefs && !stillPendingPref) {
         applyPushPrefsToUi(res.prefs);
         if (sub && window.PhotoCache && window.PhotoCache.setKv) {
           window.PhotoCache.setKv(PUSH_PREFS_CACHE_KV_KEY, {
@@ -1973,21 +2732,25 @@
         }
       }
 
-      if (sub && res.ok && res.subscribedThisDevice) {
-        statusEl.textContent = '✅ 本裝置已開啟原生手機通知（帳號共 ' + (res.deviceCount || 1) + ' 部裝置接收中）。';
-        prefsGroup.classList.remove('hidden');
-        testBtn.classList.toggle('hidden', !state.devToolsUnlocked);
-        toggleBtn.className = 'btn-lg btn-danger-outline';
-        toggleBtn.textContent = '關閉本裝置手機通知';
-      } else {
-        statusEl.textContent = '尚未於本裝置開啟通知。開啟後，對方寫新回憶、派心心或紀念日當日／提前 7 日 & 1 日都會直接彈系統通知！';
-        prefsGroup.classList.add('hidden');
-        testBtn.classList.add('hidden');
-        toggleBtn.className = 'btn-lg btn-primary';
-        toggleBtn.textContent = '🔔 開啟本裝置手機通知';
-      }
+      const serverOn = Boolean(sub && res.ok && res.subscribedThisDevice);
+      state.pushServerSubscribed = serverOn;
+      state.pushDeviceCount = (res.ok && res.deviceCount) ? res.deviceCount : (serverOn ? 1 : 0);
+      state.pushStatusLoaded = true;
+
+      savePushStatusCache({
+        endpoint: serverOn && sub ? sub.endpoint : '',
+        subscribedThisDevice: serverOn,
+        deviceCount: state.pushDeviceCount,
+        prefs: (res.ok && res.prefs) ? res.prefs : readPushPrefsFromUi()
+      });
+
+      renderPushCardUi(serverOn, state.pushDeviceCount);
     } catch (err) {
-      statusEl.textContent = '無法讀取推播狀態：' + err.message;
+      if (!opts.silent && !state.pushStatusLoaded) {
+        statusEl.textContent = '無法讀取推播狀態：' + err.message;
+      }
+    } finally {
+      state.isRefreshingPush = false;
     }
   }
 
@@ -2019,28 +2782,46 @@
   }
 
   async function togglePushSubscription() {
-    if (state.pushSubscription) {
-      // 取消訂閱
-      showLoading('正在關閉通知…', '正在移除本裝置的推播訂閱（請勿關閉 App）');
+    // 重要修復：必須同時以「本機訂閱 + 伺服器實際已訂閱」判斷目前開關狀態，
+    // 徹底杜絕上次關閉時秒閂 App 遺留幽靈本機訂閱、導致撳「開啟」誤彈「關閉」嘅 Bug！
+    const isEffectivelyOn = Boolean(state.pushSubscription && state.pushServerSubscribed === true);
+
+    if (isEffectivelyOn) {
+      const subToClose = state.pushSubscription;
+      const endpoint = subToClose.endpoint;
+
+      // 1. 先落盤待同步退訂任務 + 更新本機快取（即使下一秒即閂 App 都會同步完成）
+      await upsertPendingAction({ type: 'push_unsub', endpoint: endpoint });
+      savePushStatusCache({
+        endpoint: '',
+        subscribedThisDevice: false,
+        deviceCount: Math.max(0, (state.pushDeviceCount || 1) - 1),
+        prefs: readPushPrefsFromUi()
+      });
+
+      // 2. 先解除本機推播訂閱（約 10ms，確保絕唔留幽靈訂閱）
       try {
-        const endpoint = state.pushSubscription.endpoint;
-        await removePendingAction(function (a) { return a.type === 'push_prefs' && a.endpoint === endpoint; });
-        await apiPost('delete_push_sub', { endpoint: endpoint });
-        await state.pushSubscription.unsubscribe();
-        state.pushSubscription = null;
-        setPushSyncPill('', '');
-        hideLoading();
-        await refreshPushUi();
-        showToast('已關閉本裝置手機通知');
-      } catch (err) {
-        hideLoading();
-        showToast('關閉失敗：' + err.message);
+        await subToClose.unsubscribe();
+      } catch (e) {}
+      state.pushSubscription = null;
+      state.pushServerSubscribed = false;
+      state.pushDeviceCount = Math.max(0, (state.pushDeviceCount || 1) - 1);
+      renderPushCardUi(false, state.pushDeviceCount);
+
+      // 3. 用 keepalive 背景通知 Google Sheet 移除訂閱
+      if (!navigator.onLine) {
+        setPushSyncPill('queued', '📦 待連線同步');
+        showToast('已關閉本裝置通知（有訊號即同步雲端）');
+        return;
       }
+      setPushSyncPill('syncing', '⏳ 關閉同步中…');
+      showToast('已關閉本裝置手機通知');
+      flushPendingActions(null, { onlyNonLike: true });
       return;
     }
 
-    // 開啟訂閱
-    showLoading('正在開啟手機通知…', '請在系統彈窗按「允許」（請勿關閉 App）');
+    // 開啟訂閱：先請求系統通知權限（保持喺點擊事件同步觸發以符合 iOS Safari 規定）
+    showLoading('正在開啟手機通知…', '請在系統彈窗按「允許」');
     try {
       const perm = await Notification.requestPermission();
       if (perm !== 'granted') {
@@ -2055,35 +2836,62 @@
         throw new Error('Service Worker 尚未就緒，請重新整理後再試');
       }
 
-      const appServerKey = urlBase64ToUint8Array(state.meta.vapidPublicKey);
-      const sub = await reg.pushManager.subscribe({
-        userVisibleOnly: true,
-        applicationServerKey: appServerKey
-      });
+      // 若本機殘留舊幽靈訂閱且格式有效，直接重用並重新寫入 Google Sheet；否則重新訂閱
+      let sub = await reg.pushManager.getSubscription();
+      const subJson = sub ? sub.toJSON() : null;
+      if (!sub || !subJson || !subJson.endpoint || !subJson.keys || !subJson.keys.p256dh || !subJson.keys.auth) {
+        if (sub) {
+          try { await sub.unsubscribe(); } catch (e) {}
+        }
+        const appServerKey = urlBase64ToUint8Array(state.meta.vapidPublicKey);
+        sub = await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: appServerKey
+        });
+      }
+
       state.pushSubscription = sub;
+      state.pushServerSubscribed = true;
+      state.pushDeviceCount = Math.max(1, state.pushDeviceCount || 1);
 
       const prefs = readPushPrefsFromUi();
       const deviceLabel = isIosDevice() ? 'iPhone / iPad' : (/Android/i.test(navigator.userAgent) ? 'Android 手機' : '電腦瀏覽器');
-      const res = await apiPost('save_push_sub', {
+
+      // Write-Ahead：先落盤訂閱佇列與本機快取，再背景 keepalive 寫入 Google Sheet
+      if (window.PhotoCache && window.PhotoCache.setKv) {
+        await window.PhotoCache.setKv(PUSH_PREFS_CACHE_KV_KEY, {
+          endpoint: sub.endpoint,
+          prefs: prefs,
+          updatedAt: Date.now()
+        });
+      }
+      savePushStatusCache({
+        endpoint: sub.endpoint,
+        subscribedThisDevice: true,
+        deviceCount: state.pushDeviceCount,
+        prefs: prefs
+      });
+      await upsertPendingAction({
+        type: 'push_sub',
+        endpoint: sub.endpoint,
         subscription: sub.toJSON(),
         deviceLabel: deviceLabel,
         prefs: prefs
       });
 
       hideLoading();
-      if (!res.ok) {
-        showToast(res.message || '儲存推播訂閱失敗');
+      renderPushCardUi(true, state.pushDeviceCount);
+
+      if (!navigator.onLine) {
+        setPushSyncPill('queued', '📦 待連線同步');
+        showToast('已開啟本機通知，有返訊號即時同步雲端 ✈️');
         return;
       }
-      if (window.PhotoCache && window.PhotoCache.setKv) {
-        window.PhotoCache.setKv(PUSH_PREFS_CACHE_KV_KEY, {
-          endpoint: sub.endpoint,
-          prefs: prefs,
-          updatedAt: Date.now()
-        });
-      }
-      await refreshPushUi();
+
+      setPushSyncPill('syncing', '⏳ 開啟同步中…');
       showToast('已成功開啟本裝置手機通知 🔔');
+      await flushPendingActions(null, { onlyNonLike: true });
+      refreshPushUi({ silent: true });
     } catch (err) {
       hideLoading();
       showToast('開啟通知失敗：' + err.message);
@@ -2103,6 +2911,12 @@
         updatedAt: Date.now()
       });
     }
+    savePushStatusCache({
+      endpoint: endpoint,
+      subscribedThisDevice: state.pushServerSubscribed !== false,
+      deviceCount: Math.max(1, state.pushDeviceCount || 1),
+      prefs: prefs
+    });
     await upsertPendingAction({
       type: 'push_prefs',
       endpoint: endpoint,
@@ -2119,7 +2933,7 @@
     // 輕微合併 280ms 內連續撥動嘅多個開關，減少多餘請求
     clearTimeout(state.pushPrefsSyncTimer);
     state.pushPrefsSyncTimer = setTimeout(function () {
-      flushPendingActions(null);
+      flushPendingActions(null, { onlyNonLike: true });
     }, 280);
   }
 
@@ -2205,35 +3019,81 @@
           queueThumbnailFetch(id);
         }
       });
-    }, { rootMargin: '320px 0px' });
+    }, { rootMargin: '360px 0px' });
     return state.thumbObserver;
   }
 
+  /**
+   * 縮圖秒開載入器（v3.2.0）：
+   * 1. 已喺記憶體嘅縮圖 0ms 貼圖；
+   * 2. 頁面前 24 張縮圖即時並行秒讀本機 IndexedDB（唔使等 IntersectionObserver 或 Google 同步，重開 App <0.05s 出圖）；
+   * 3. 本機未快取或更下面嘅縮圖先交由可見布局嘅 IntersectionObserver 懶載入。
+   */
   function loadVisibleThumbnails() {
     const scope = state.activeTab === 'gallery'
       ? $('panel-gallery')
       : (state.activeTab === 'timeline' ? $('panel-timeline') : document);
-    const imgs = (scope || document).querySelectorAll('img[data-private-id]');
+    const imgs = Array.from((scope || document).querySelectorAll('img[data-private-id]'));
     const observer = ensureThumbObserver();
+
+    const missingImgs = [];
+    const seenFastIds = new Set();
 
     imgs.forEach(function (img) {
       const id = img.getAttribute('data-private-id');
       if (!id) return;
       if (state.photoDataMap[id]) {
         applyPhotoToDom(id, state.photoDataMap[id], false);
-      } else if (observer) {
-        observer.observe(img);
       } else {
-        queueThumbnailFetch(id);
+        missingImgs.push({ img: img, id: id });
       }
     });
+
+    if (missingImgs.length === 0) return;
+
+    // 並行從 IndexedDB 秒讀首批縮圖（完全非阻斷，避免重開 App 等 Google Sheet）
+    const fastBatch = [];
+    for (let i = 0; i < missingImgs.length; i++) {
+      const item = missingImgs[i];
+      if (fastBatch.length < 24 && !seenFastIds.has(item.id)) {
+        seenFastIds.add(item.id);
+        fastBatch.push(item);
+      } else if (observer) {
+        observer.observe(item.img);
+      } else {
+        queueThumbnailFetch(item.id);
+      }
+    }
+
+    if (fastBatch.length > 0 && window.PhotoCache && window.PhotoCache.get) {
+      Promise.all(fastBatch.map(function (item) {
+        return window.PhotoCache.get(item.id).then(function (cached) {
+          if (cached) {
+            state.photoDataMap[item.id] = cached;
+            applyPhotoToDom(item.id, cached, false);
+          } else if (observer) {
+            observer.observe(item.img);
+          } else {
+            queueThumbnailFetch(item.id);
+          }
+        }).catch(function () {
+          if (observer) observer.observe(item.img);
+          else queueThumbnailFetch(item.id);
+        });
+      }));
+    } else {
+      fastBatch.forEach(function (item) {
+        if (observer) observer.observe(item.img);
+        else queueThumbnailFetch(item.id);
+      });
+    }
   }
 
   function queueThumbnailFetch(id) {
     if (!id || state.photoDataMap[id] || state.inFlightIds.has(id)) return;
     state.thumbQueue.add(id);
     clearTimeout(state.thumbFlushTimer);
-    state.thumbFlushTimer = setTimeout(flushThumbnailQueue, 40);
+    state.thumbFlushTimer = setTimeout(flushThumbnailQueue, 30);
   }
 
   async function flushThumbnailQueue() {
@@ -2241,23 +3101,36 @@
     const ids = Array.from(state.thumbQueue);
     state.thumbQueue.clear();
 
-    const needRemote = [];
-    for (let i = 0; i < ids.length; i++) {
-      const id = ids[i];
+    const toCheck = [];
+    ids.forEach(function (id) {
       if (state.photoDataMap[id]) {
         applyPhotoToDom(id, state.photoDataMap[id], false);
-        continue;
+      } else if (!state.inFlightIds.has(id)) {
+        state.inFlightIds.add(id);
+        toCheck.push(id);
       }
-      if (state.inFlightIds.has(id)) continue;
-      state.inFlightIds.add(id);
-      const cached = window.PhotoCache ? await window.PhotoCache.get(id) : null;
-      if (cached) {
-        state.photoDataMap[id] = cached;
-        state.inFlightIds.delete(id);
-        applyPhotoToDom(id, cached, true);
-      } else {
-        needRemote.push(id);
-      }
+    });
+
+    if (toCheck.length === 0) return;
+
+    // 並行查本機 IndexedDB，命中即秒貼圖，未命中先發遠端批次請求
+    const needRemote = [];
+    if (window.PhotoCache && window.PhotoCache.get) {
+      await Promise.all(toCheck.map(function (id) {
+        return window.PhotoCache.get(id).then(function (cached) {
+          if (cached) {
+            state.photoDataMap[id] = cached;
+            state.inFlightIds.delete(id);
+            applyPhotoToDom(id, cached, true);
+          } else {
+            needRemote.push(id);
+          }
+        }).catch(function () {
+          needRemote.push(id);
+        });
+      }));
+    } else {
+      toCheck.forEach(function (id) { needRemote.push(id); });
     }
 
     if (needRemote.length === 0) return;
@@ -2293,7 +3166,7 @@
       if (img.src !== dataUrl) {
         img.src = dataUrl;
       }
-      img.classList.remove('hidden');
+      img.classList.remove('hidden', 'is-loading');
       if (animateFade) {
         img.classList.add('loaded');
       }
@@ -2505,7 +3378,10 @@
     let thumbUrl = state.photoDataMap[photo.thumbId];
     if (!thumbUrl && window.PhotoCache) {
       thumbUrl = await window.PhotoCache.get(photo.thumbId);
-      if (thumbUrl) state.photoDataMap[photo.thumbId] = thumbUrl;
+      if (thumbUrl) {
+        state.photoDataMap[photo.thumbId] = thumbUrl;
+        applyPhotoToDom(photo.thumbId, thumbUrl, false);
+      }
     }
 
     if (!state.lightboxItems[idxSnap] || state.lightboxIndex !== idxSnap) return;
@@ -2853,7 +3729,7 @@
     );
 
     try {
-      // 1. 先在本機壓縮／準備全部新相片
+      // 1. 先在本機壓縮／準備全部新相片，每張賦予唯一 photoClientId 防止中斷重傳重複上載
       for (let p = 0; p < totalNew; p++) {
         showLoading(
           navigator.onLine ? (isEdit ? '正在儲存修改…' : '正在發佈回憶…') : '正在暫存離線回憶…',
@@ -2861,11 +3737,12 @@
           Math.round(((p + 0.5) / Math.max(1, totalNew)) * 28)
         );
         const prepared = await window.ImageUtils.preparePhotoForUpload(state.draftNewFiles[p].file, qualityMode);
+        prepared.photoClientId = 'ph_' + Date.now() + '_' + p + '_' + Math.random().toString(36).slice(2, 7);
         preparedPhotos.push(prepared);
       }
 
       // 2. Write-Ahead（先落盤、後上傳）：未開始上傳前先安全寫入 IndexedDB Outbox！
-      //    即使上傳中途意外殺 App 或冇電，下次開 App 都會接續進度自動續傳，零遺失。
+      //    即使上傳中途意外殺 App 或冇電，下次開 App 都會接續進度自動續傳，零遺失、零重複。
       outboxRecord = await enqueueOutboxItem({
         editingId: editingIdSnap || null,
         date: date,
@@ -2897,11 +3774,12 @@
         const pctStart = 30 + Math.round(((idxDone + 0.3) / (totalNew + 1)) * 60);
         showLoading(
           isEdit ? '正在儲存修改…' : '正在發佈回憶…',
-          '正在私人上傳第 ' + (idxDone + 1) + ' / ' + totalNew + ' 張相片（請勿關閉 App；若意外中斷下次會自動續傳）',
+          '正在私人上傳第 ' + (idxDone + 1) + ' / ' + totalNew + ' 張相片（若意外中斷，下次開 App 會自動續傳）',
           pctStart
         );
 
         const uploadRes = await apiPost('upload_photo', {
+          photoClientId: prepared.photoClientId,
           fileName: prepared.fileName,
           mimeType: prepared.mimeType,
           fullBase64: prepared.fullDataUrl,
@@ -2929,18 +3807,19 @@
 
         showLoading(
           isEdit ? '正在儲存修改…' : '正在發佈回憶…',
-          '已完成上傳第 ' + (idxDone + 1) + ' / ' + totalNew + ' 張相片（請勿關閉 App）',
+          '已完成上傳第 ' + (idxDone + 1) + ' / ' + totalNew + ' 張相片',
           30 + Math.round(((idxDone + 1) / (totalNew + 1)) * 60)
         );
       }
 
       showLoading(
         isEdit ? '正在儲存修改…' : '正在發佈回憶…',
-        '正在寫入私人 Google Sheet…（請勿關閉 App）',
+        '正在寫入私人 Google Sheet…',
         94
       );
 
       const payload = {
+        clientRequestId: outboxRecord.id,
         date: date,
         location: location,
         title: title,
@@ -2967,18 +3846,20 @@
         if (window.PhotoCache && window.PhotoCache.deleteOutboxItem) {
           await window.PhotoCache.deleteOutboxItem(outboxRecord.id);
         }
+        delete state.outboxProgressMap[outboxRecord.id];
         state.outbox = state.outbox.filter(function (x) { return x.id !== outboxRecord.id; });
       }
 
       if (editingIdSnap) {
         const idx = state.entries.findIndex(function (e) { return e.id === editingIdSnap; });
         if (idx !== -1) state.entries[idx] = saveRes.entry;
-      } else {
+      } else if (!state.entries.some(function (e) { return e.id === saveRes.entry.id; })) {
         state.entries.unshift(saveRes.entry);
         localStorage.removeItem(DRAFT_KEY);
       }
 
       sortEntriesDesc();
+      state.lastRenderedDataSig = '';
       saveSnapshotToCache();
 
       state.draftNewFiles.forEach(function (f) { URL.revokeObjectURL(f.previewUrl); });
@@ -2999,6 +3880,7 @@
         closeComposer();
         renderOutbox();
         setActiveTab('timeline');
+        scheduleRetryBackoff();
         showToast('📶 訊號中斷，已保留進度於手機！有返訊號即時續傳');
         return;
       }
@@ -3008,6 +3890,7 @@
         if (window.PhotoCache && window.PhotoCache.deleteOutboxItem) {
           await window.PhotoCache.deleteOutboxItem(outboxRecord.id);
         }
+        delete state.outboxProgressMap[outboxRecord.id];
         state.outbox = state.outbox.filter(function (x) { return x.id !== outboxRecord.id; });
         renderOutbox();
       }
@@ -3020,7 +3903,7 @@
   }
 
   /* ==========================================================================
-   * In-Place Like Toggle (Heart Pop + Pending Actions Queue) & Soft-Delete
+   * In-Place Like Toggle (Heart Pop + keepalive) & Optimistic Soft-Delete
    * ======================================================================== */
 
   function updateLikeButtonDom(btnEl, entry, animatePop) {
@@ -3063,7 +3946,7 @@
     }
 
     try {
-      const res = await apiPost('toggle_like', { id: entryId });
+      const res = await apiPost('toggle_like', { id: entryId }, true, { keepalive: true });
       if (res.ok && Array.isArray(res.likedBy)) {
         await removePendingAction(function (a) { return a.id === pendingAct.id; });
         entry.likedBy = res.likedBy;
@@ -3072,7 +3955,7 @@
       }
     } catch (err) {
       if (isNetworkError(err)) {
-        // 保留於本機待同步佇列，下次連線／開 App 自動冪等補傳
+        scheduleRetryBackoff();
         showToast('📦 訊號較弱，已記低心心稍後自動同步');
       } else {
         await removePendingAction(function (a) { return a.id === pendingAct.id; });
@@ -3087,26 +3970,24 @@
     if (!window.confirm('確定要將呢篇回憶移入垃圾桶嗎？（之後可於「垃圾桶」分頁還原或永久刪除）')) {
       return;
     }
-    showLoading('正在移入垃圾桶…', '更新 Google Sheet 狀態中（請勿關閉 App）');
-    try {
-      const res = await apiPost('delete_entry', { id: entryId });
-      hideLoading();
-      if (!res.ok) {
-        showToast(res.message || '移入垃圾桶失敗');
-        return;
-      }
-      const target = state.entries.find(function (e) { return e.id === entryId; });
-      state.entries = state.entries.filter(function (e) { return e.id !== entryId; });
-      if (target) {
-        state.trash.unshift(target);
-      }
-      saveSnapshotToCache();
-      renderAll();
-      showToast('已移入垃圾桶，可隨時還原或永久刪除');
-    } catch (err) {
-      hideLoading();
-      showToast('刪除失敗：' + err.message);
+
+    // 樂觀即時移入垃圾桶 + 寫入本機待同步佇列 + keepalive 背景送出
+    const target = state.entries.find(function (e) { return e.id === entryId; });
+    state.entries = state.entries.filter(function (e) { return e.id !== entryId; });
+    if (target && !state.trash.some(function (t) { return t.id === target.id; })) {
+      state.trash.unshift(target);
     }
+    state.lastRenderedDataSig = '';
+    saveSnapshotToCache();
+    renderAll();
+
+    await upsertPendingAction({ type: 'soft_delete', entryId: entryId });
+    if (!navigator.onLine) {
+      showToast('📦 已移入垃圾桶，有訊號即自動同步');
+      return;
+    }
+    showToast('已移入垃圾桶，可隨時還原或永久刪除');
+    flushPendingActions(null, { onlyNonLike: true });
   }
 
   /* ==========================================================================

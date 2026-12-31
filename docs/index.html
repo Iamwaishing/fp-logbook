@@ -8,11 +8,11 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="Log Book" />
   <title>Our Log Book</title>
-  <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png?v=3.1.0" />
-  <link rel="icon" type="image/svg+xml" href="./icon.svg?v=3.1.0" />
-  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png?v=3.1.0" />
-  <link rel="manifest" href="./manifest.json?v=3.1.0" />
-  <link rel="stylesheet" href="./styles.css?v=3.1.0" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png?v=3.2.0" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg?v=3.2.0" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png?v=3.2.0" />
+  <link rel="manifest" href="./manifest.json?v=3.2.0" />
+  <link rel="stylesheet" href="./styles.css?v=3.2.0" />
   <!-- Google Identity Services (Official Google Sign-In) -->
   <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
@@ -43,7 +43,7 @@
   </section>
 
   <!-- =================================================================== -->
-  <!-- MAIN APP VIEW (Native Mobile App Shell v3.1.0)                      -->
+  <!-- MAIN APP VIEW (Native Mobile App Shell v3.2.0)                      -->
   <!-- =================================================================== -->
   <div id="app-view" class="app-container hidden">
     <!-- New Version Update Banner (Auto-detected from version.json) -->
@@ -117,7 +117,7 @@
         <button id="empty-trash-btn" class="btn-sm btn-danger-outline hidden" type="button">🗑 清空垃圾桶</button>
       </div>
       <div class="info-banner">
-        移入垃圾桶嘅紀錄仍可隨時「還原」；按「永久刪除」會真正剷除 Google Sheet 紀錄並將對應雲端相片移入 Google Drive 垃圾桶。
+        移入垃圾桶嘅紀錄仍可隨時「還原」；按「永久刪除」會先分批徹底清理所有雲端相片，確認清晒先刪除 Google Sheet 紀錄（中途閂 App 重開會自動續刪）。
       </div>
       <div id="trash-list" class="trash-list"></div>
     </main>
@@ -128,8 +128,11 @@
         <!-- Card 1: Google Sheet Config -->
         <section class="settings-card">
           <div class="settings-card-head">
-            <h2 class="settings-card-title">💕 情侶設定（同步至 Google Sheet）</h2>
-            <p class="settings-card-desc">修改後會直接寫入 Google Sheet 的 Config 分頁，兩個人下次打開都會同步更新。</p>
+            <div class="settings-version-head">
+              <h2 class="settings-card-title">💕 情侶設定（同步至 Google Sheet）</h2>
+              <span id="config-sync-pill" class="sync-pill hidden"></span>
+            </div>
+            <p class="settings-card-desc">修改後會即時套用並背景寫入 Google Sheet 的 Config 分頁，兩個人下次打開都會同步更新。</p>
           </div>
 
           <div class="field-group">
@@ -238,7 +241,7 @@
           <div class="settings-card-head">
             <div class="settings-version-head">
               <h2 class="settings-card-title">🔄 網站版本與更新</h2>
-              <span id="settings-version-pill" class="version-pill">v3.1.0</span>
+              <span id="settings-version-pill" class="version-pill">v3.2.0</span>
             </div>
             <p id="settings-version-status" class="settings-card-desc">點擊下方按鈕可手動檢查網站是否有新版本。</p>
           </div>
@@ -435,9 +438,9 @@
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <!-- Scripts -->
-  <script src="./config.js?v=3.1.0"></script>
-  <script src="./cache.js?v=3.1.0"></script>
-  <script src="./image-utils.js?v=3.1.0"></script>
-  <script src="./app.js?v=3.1.0"></script>
+  <script src="./config.js?v=3.2.0"></script>
+  <script src="./cache.js?v=3.2.0"></script>
+  <script src="./image-utils.js?v=3.2.0"></script>
+  <script src="./app.js?v=3.2.0"></script>
 </body>
 </html>
