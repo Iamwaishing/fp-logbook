@@ -8,11 +8,11 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="Log Book" />
   <title>Our Log Book</title>
-  <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png?v=3.2.0" />
-  <link rel="icon" type="image/svg+xml" href="./icon.svg?v=3.2.0" />
-  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png?v=3.2.0" />
-  <link rel="manifest" href="./manifest.json?v=3.2.0" />
-  <link rel="stylesheet" href="./styles.css?v=3.2.0" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png?v=3.2.1" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg?v=3.2.1" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png?v=3.2.1" />
+  <link rel="manifest" href="./manifest.json?v=3.2.1" />
+  <link rel="stylesheet" href="./styles.css?v=3.2.1" />
   <!-- Google Identity Services (Official Google Sign-In) -->
   <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
@@ -43,7 +43,7 @@
   </section>
 
   <!-- =================================================================== -->
-  <!-- MAIN APP VIEW (Native Mobile App Shell v3.2.0)                      -->
+  <!-- MAIN APP VIEW (Native Mobile App Shell v3.2.1)                      -->
   <!-- =================================================================== -->
   <div id="app-view" class="app-container hidden">
     <!-- New Version Update Banner (Auto-detected from version.json) -->
@@ -236,12 +236,35 @@
           <button id="clear-cache-btn" class="btn-lg btn-secondary" type="button">清除本機相片快取</button>
         </section>
 
+        <!-- Card 4.5: Cloud Drive Orphan Photo Reconciliation GC (v3.2.1) -->
+        <section class="settings-card">
+          <div class="settings-card-head">
+            <h2 class="settings-card-title">☁️ 雲端孤兒相片對賬清理</h2>
+            <p id="settings-orphan-desc" class="settings-card-desc">
+              比對 Google Drive 相簿與 Google Sheet 紀錄，安全找出並清理已無被任何回憶或垃圾桶引用的殘留相片（每日朝早 09:00 亦會自動巡檢清理超過 24 小時的孤兒檔）。
+            </p>
+          </div>
+          <div id="orphan-progress-wrap" class="card-progress-wrap hidden" style="border-top:none;padding-top:0">
+            <div class="card-progress-row">
+              <span id="orphan-progress-text" class="card-progress-text"></span>
+              <span id="orphan-progress-pct" class="card-progress-pct">0%</span>
+            </div>
+            <div class="card-progress-track">
+              <div id="orphan-progress-fill" class="card-progress-fill danger" style="width:6%"></div>
+            </div>
+          </div>
+          <div class="settings-btn-stack">
+            <button id="scan-orphan-drive-btn" class="btn-lg btn-secondary" type="button">🔍 掃描雲端孤兒相片</button>
+            <button id="clean-orphan-drive-btn" class="btn-lg btn-danger-soft hidden" type="button">🗑 立即清理雲端孤兒檔</button>
+          </div>
+        </section>
+
         <!-- Card 5: Website Version & Update Checker -->
         <section class="settings-card">
           <div class="settings-card-head">
             <div class="settings-version-head">
               <h2 class="settings-card-title">🔄 網站版本與更新</h2>
-              <span id="settings-version-pill" class="version-pill">v3.2.0</span>
+              <span id="settings-version-pill" class="version-pill">v3.2.1</span>
             </div>
             <p id="settings-version-status" class="settings-card-desc">點擊下方按鈕可手動檢查網站是否有新版本。</p>
           </div>
@@ -438,9 +461,9 @@
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <!-- Scripts -->
-  <script src="./config.js?v=3.2.0"></script>
-  <script src="./cache.js?v=3.2.0"></script>
-  <script src="./image-utils.js?v=3.2.0"></script>
-  <script src="./app.js?v=3.2.0"></script>
+  <script src="./config.js?v=3.2.1"></script>
+  <script src="./cache.js?v=3.2.1"></script>
+  <script src="./image-utils.js?v=3.2.1"></script>
+  <script src="./app.js?v=3.2.1"></script>
 </body>
 </html>

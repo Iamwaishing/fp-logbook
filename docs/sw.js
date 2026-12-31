@@ -1,24 +1,24 @@
 /**
- * Couple Log Book — Service Worker (v3.2.0)
+ * Couple Log Book — Service Worker (v3.2.1)
  * 1. 快取 App Shell 靜態介面（弱訊號／地鐵內一樣秒開 App）
  * 2. 絕不攔截 version.json 或 Google Apps Script API（確保更新偵測與同步準確）
  * 3. 處理背景原生 Web Push 推播通知與點擊跳轉
  */
 
-const SHELL_CACHE = 'logbook-shell-v3.2.0';
+const SHELL_CACHE = 'logbook-shell-v3.2.1';
 const SHELL_ASSETS = [
   './',
   './index.html',
-  './styles.css?v=3.2.0',
-  './config.js?v=3.2.0',
-  './cache.js?v=3.2.0',
-  './image-utils.js?v=3.2.0',
-  './app.js?v=3.2.0',
-  './manifest.json?v=3.2.0',
-  './icon-192.png?v=3.2.0',
-  './icon-512.png?v=3.2.0',
-  './apple-touch-icon.png?v=3.2.0',
-  './icon.svg?v=3.2.0'
+  './styles.css?v=3.2.1',
+  './config.js?v=3.2.1',
+  './cache.js?v=3.2.1',
+  './image-utils.js?v=3.2.1',
+  './app.js?v=3.2.1',
+  './manifest.json?v=3.2.1',
+  './icon-192.png?v=3.2.1',
+  './icon-512.png?v=3.2.1',
+  './apple-touch-icon.png?v=3.2.1',
+  './icon.svg?v=3.2.1'
 ];
 
 self.addEventListener('install', function (event) {
