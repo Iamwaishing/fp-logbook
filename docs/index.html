@@ -8,11 +8,11 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="Log Book" />
   <title>Our Log Book</title>
-  <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png?v=3.0.0" />
-  <link rel="icon" type="image/svg+xml" href="./icon.svg?v=3.0.0" />
-  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png?v=3.0.0" />
-  <link rel="manifest" href="./manifest.json?v=3.0.0" />
-  <link rel="stylesheet" href="./styles.css?v=3.0.0" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png?v=3.1.0" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg?v=3.1.0" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png?v=3.1.0" />
+  <link rel="manifest" href="./manifest.json?v=3.1.0" />
+  <link rel="stylesheet" href="./styles.css?v=3.1.0" />
   <!-- Google Identity Services (Official Google Sign-In) -->
   <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
@@ -43,7 +43,7 @@
   </section>
 
   <!-- =================================================================== -->
-  <!-- MAIN APP VIEW (Native Mobile App Shell v3.0.0)                      -->
+  <!-- MAIN APP VIEW (Native Mobile App Shell v3.1.0)                      -->
   <!-- =================================================================== -->
   <div id="app-view" class="app-container hidden">
     <!-- New Version Update Banner (Auto-detected from version.json) -->
@@ -79,7 +79,7 @@
         </div>
       </div>
 
-      <div id="search-drawer" class="search-drawer hidden">
+      <div id="search-drawer" class="search-drawer" aria-hidden="true">
         <input id="search-input" class="field-input" type="search" placeholder="搜尋標題、內容、地點或 #標籤…" />
         <div id="tag-chip-strip" class="chip-strip"></div>
       </div>
@@ -178,7 +178,10 @@
         <!-- Card 2: Native Push Notifications & Anniversary Milestones -->
         <section class="settings-card">
           <div class="settings-card-head">
-            <h2 class="settings-card-title">🔔 手機推播通知與紀念日</h2>
+            <div class="settings-version-head">
+              <h2 class="settings-card-title">🔔 手機推播通知與紀念日</h2>
+              <span id="push-sync-pill" class="sync-pill hidden"></span>
+            </div>
             <p id="push-status-text" class="settings-card-desc">正在檢查本裝置推播狀態…</p>
           </div>
 
@@ -235,7 +238,7 @@
           <div class="settings-card-head">
             <div class="settings-version-head">
               <h2 class="settings-card-title">🔄 網站版本與更新</h2>
-              <span id="settings-version-pill" class="version-pill">v3.0.0</span>
+              <span id="settings-version-pill" class="version-pill">v3.1.0</span>
             </div>
             <p id="settings-version-status" class="settings-card-desc">點擊下方按鈕可手動檢查網站是否有新版本。</p>
           </div>
@@ -288,15 +291,17 @@
   </div>
 
   <!-- =================================================================== -->
-  <!-- COMPOSER MODAL (Native Slide-up Bottom Sheet)                       -->
+  <!-- COMPOSER MODAL (Native Slide-up / Pull-down Bottom Sheet)           -->
   <!-- =================================================================== -->
   <div id="composer-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
-    <div class="composer-sheet">
-      <div class="sheet-handle"></div>
-      <div class="composer-header">
-        <button id="composer-cancel-btn" class="btn-sm btn-ghost" type="button">取消</button>
-        <div id="composer-heading" class="composer-title">新增生活紀錄</div>
-        <button id="composer-submit-btn" class="btn-sm btn-primary" type="button">發佈</button>
+    <div id="composer-sheet" class="composer-sheet">
+      <div id="composer-drag-zone" class="composer-drag-zone">
+        <div class="sheet-handle"></div>
+        <div class="composer-header">
+          <button id="composer-cancel-btn" class="btn-sm btn-ghost" type="button">取消</button>
+          <div id="composer-heading" class="composer-title">新增生活紀錄</div>
+          <button id="composer-submit-btn" class="btn-sm btn-primary" type="button">發佈</button>
+        </div>
       </div>
 
       <div class="composer-body">
@@ -427,12 +432,12 @@
   </div>
 
   <!-- Toast -->
-  <div id="toast" class="toast hidden"></div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <!-- Scripts -->
-  <script src="./config.js?v=3.0.0"></script>
-  <script src="./cache.js?v=3.0.0"></script>
-  <script src="./image-utils.js?v=3.0.0"></script>
-  <script src="./app.js?v=3.0.0"></script>
+  <script src="./config.js?v=3.1.0"></script>
+  <script src="./cache.js?v=3.1.0"></script>
+  <script src="./image-utils.js?v=3.1.0"></script>
+  <script src="./app.js?v=3.1.0"></script>
 </body>
 </html>

@@ -568,12 +568,29 @@ input[type="date"].date-input::-webkit-date-and-time-value {
   transition: none;
 }
 
-/* Search Drawer */
+/* Search Drawer (Smooth Expand & Collapse) */
 .search-drawer {
-  padding: 10px 0 14px;
+  max-height: 0;
+  opacity: 0;
+  padding: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   gap: 10px;
+  pointer-events: none;
+  transform: translateY(-6px);
+  transition: max-height 0.26s cubic-bezier(0.32, 0.72, 0, 1),
+              opacity 0.22s ease,
+              padding 0.26s cubic-bezier(0.32, 0.72, 0, 1),
+              transform 0.26s cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+.search-drawer.is-open {
+  max-height: 150px;
+  opacity: 1;
+  padding: 10px 0 4px;
+  pointer-events: auto;
+  transform: translateY(0);
 }
 
 .chip-strip {
@@ -1206,14 +1223,43 @@ input[type="date"].date-input::-webkit-date-and-time-value {
   transform: scale(0.91);
 }
 
-/* Native Animations & Offline Outbox Cards */
+/* Native Animations & Offline Outbox Cards (v3.1.0) */
 @keyframes panelFadeIn {
   from { opacity: 0; transform: translateY(4px); }
   to { opacity: 1; transform: translateY(0); }
 }
 
+@keyframes panelEnterRight {
+  from { opacity: 0; transform: translateX(16px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+@keyframes panelEnterLeft {
+  from { opacity: 0; transform: translateX(-16px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
 .panel-view {
-  animation: panelFadeIn 0.18s ease-out;
+  animation: panelFadeIn 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.panel-view.panel-enter-right {
+  animation: panelEnterRight 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.panel-view.panel-enter-left {
+  animation: panelEnterLeft 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.gallery-item,
+.photo-tile,
+.photo-single {
+  transition: transform 0.14s ease;
+}
+
+.gallery-item:active,
+.photo-tile:active {
+  transform: scale(0.96);
 }
 
 @keyframes heartPop {
@@ -1301,7 +1347,7 @@ input[type="date"].date-input::-webkit-date-and-time-value {
 }
 
 /* ============================================================================
- * Composer Modal (Native Slide-up Bottom Sheet)
+ * Composer Modal (Symmetric Slide-Up / Slide-Down + Pull-Down Dismiss)
  * ========================================================================== */
 
 .modal-backdrop {
@@ -1310,9 +1356,16 @@ input[type="date"].date-input::-webkit-date-and-time-value {
   z-index: 50;
   background: rgba(38, 29, 36, 0.48);
   backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
   display: flex;
   align-items: flex-end;
   justify-content: center;
+  opacity: 0;
+  transition: opacity 0.25s ease;
+}
+
+.modal-backdrop.is-open {
+  opacity: 1;
 }
 
 @media (min-width: 640px) {
@@ -1320,11 +1373,6 @@ input[type="date"].date-input::-webkit-date-and-time-value {
     align-items: center;
     padding: 20px;
   }
-}
-
-@keyframes sheetSlideUp {
-  from { transform: translateY(48px); opacity: 0.7; }
-  to { transform: translateY(0); opacity: 1; }
 }
 
 .composer-sheet {
@@ -1338,21 +1386,42 @@ input[type="date"].date-input::-webkit-date-and-time-value {
   flex-direction: column;
   overflow: hidden;
   box-shadow: 0 24px 60px rgba(38, 29, 36, 0.22);
-  animation: sheetSlideUp 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+  transform: translateY(100%);
+  transition: transform 0.3s cubic-bezier(0.32, 0.72, 0, 1);
+  will-change: transform;
+}
+
+.modal-backdrop.is-open .composer-sheet {
+  transform: translateY(0);
+}
+
+.composer-drag-zone {
+  background: var(--surface-tint);
+  border-bottom: 1px solid var(--border);
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .sheet-handle {
-  width: 38px;
+  width: 40px;
   height: 4px;
   border-radius: 999px;
-  background: #E4D4DE;
-  margin: 8px auto 0;
+  background: #DFC9D7;
+  margin: 9px auto 2px;
   flex-shrink: 0;
 }
 
 @media (min-width: 640px) {
   .composer-sheet {
     border-radius: 24px;
+    transform: translateY(26px) scale(0.96);
+    opacity: 0;
+    transition: transform 0.26s cubic-bezier(0.32, 0.72, 0, 1), opacity 0.22s ease;
+  }
+  .modal-backdrop.is-open .composer-sheet {
+    transform: translateY(0) scale(1);
+    opacity: 1;
   }
   .sheet-handle {
     display: none;
@@ -1364,9 +1433,7 @@ input[type="date"].date-input::-webkit-date-and-time-value {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--border);
-  background: var(--surface-tint);
+  padding: 10px 16px 12px;
 }
 
 .composer-title {
@@ -1489,7 +1556,7 @@ input[type="date"].date-input::-webkit-date-and-time-value {
 }
 
 /* ============================================================================
- * Lightbox Full-Screen Viewer
+ * Lightbox Full-Screen Viewer (Symmetric Zoom-Fade + Swipe Transitions)
  * ========================================================================== */
 
 .lightbox {
@@ -1502,6 +1569,12 @@ input[type="date"].date-input::-webkit-date-and-time-value {
   justify-content: space-between;
   padding: max(16px, env(safe-area-inset-top)) 18px max(22px, env(safe-area-inset-bottom));
   color: #FFFFFF;
+  opacity: 0;
+  transition: opacity 0.24s ease, background-color 0.2s ease;
+}
+
+.lightbox.is-open {
+  opacity: 1;
 }
 
 .lightbox-top {
@@ -1527,6 +1600,7 @@ input[type="date"].date-input::-webkit-date-and-time-value {
   align-items: center;
   justify-content: center;
   margin: 12px 0;
+  overflow: hidden;
 }
 
 .lightbox-stage img {
@@ -1535,6 +1609,33 @@ input[type="date"].date-input::-webkit-date-and-time-value {
   object-fit: contain;
   border-radius: 14px;
   box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+  transform: scale(0.92);
+  opacity: 0;
+  transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.22s ease;
+  will-change: transform, opacity;
+}
+
+.lightbox.is-open .lightbox-stage img {
+  transform: scale(1);
+  opacity: 1;
+}
+
+@keyframes lbSlideInRight {
+  from { opacity: 0.35; transform: translateX(36px) scale(0.98); }
+  to { opacity: 1; transform: translateX(0) scale(1); }
+}
+
+@keyframes lbSlideInLeft {
+  from { opacity: 0.35; transform: translateX(-36px) scale(0.98); }
+  to { opacity: 1; transform: translateX(0) scale(1); }
+}
+
+.lightbox-stage img.lb-slide-right {
+  animation: lbSlideInRight 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.lightbox-stage img.lb-slide-left {
+  animation: lbSlideInLeft 0.22s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .lightbox-hd-badge {
@@ -1574,7 +1675,7 @@ input[type="date"].date-input::-webkit-date-and-time-value {
 }
 
 /* ============================================================================
- * Global Loading Pop-up Overlay (#1 & #9)
+ * Global Loading Pop-up Overlay & Sync Pill
  * ========================================================================== */
 
 body.scroll-locked {
@@ -1643,6 +1744,35 @@ body.scroll-locked {
   -webkit-user-select: none;
 }
 
+.sync-pill {
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: opacity 0.2s ease, background 0.2s ease, color 0.2s ease;
+}
+
+.sync-pill.syncing {
+  background: var(--lavender-soft);
+  color: var(--lavender-deep);
+}
+
+.sync-pill.saved {
+  background: #EAF9F0;
+  color: #1F7A4D;
+}
+
+.sync-pill.queued {
+  background: #FEF0D1;
+  color: #8A5A12;
+}
+
 .settings-btn-stack {
   display: flex;
   flex-direction: column;
@@ -1676,6 +1806,11 @@ body.scroll-locked {
   background: var(--surface-tint);
   border: 1px solid var(--border);
   cursor: pointer;
+  transition: transform 0.12s ease, background 0.15s ease;
+}
+
+.toggle-row:active {
+  transform: scale(0.99);
 }
 
 .toggle-label {
@@ -1707,7 +1842,7 @@ body.scroll-locked {
   border-radius: 50%;
   background: #FFFFFF;
   box-shadow: 0 2px 5px rgba(0, 0, 0, 0.16);
-  transition: transform 0.18s ease;
+  transition: transform 0.2s cubic-bezier(0.32, 0.72, 0, 1);
 }
 
 .toggle-checkbox:checked {
@@ -1731,6 +1866,25 @@ body.scroll-locked {
   padding: 24px;
   overscroll-behavior: contain;
   touch-action: none;
+  opacity: 0;
+  transition: opacity 0.22s ease;
+}
+
+.loading-overlay.is-open {
+  opacity: 1;
+}
+
+.prompt-popup,
+.loading-popup {
+  transform: scale(0.92) translateY(8px);
+  opacity: 0;
+  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease;
+}
+
+.loading-overlay.is-open .prompt-popup,
+.loading-overlay.is-open .loading-popup {
+  transform: scale(1) translateY(0);
+  opacity: 1;
 }
 
 .prompt-popup {
@@ -1831,14 +1985,16 @@ body.scroll-locked {
 }
 
 /* ============================================================================
- * Toast Notification
+ * Toast Notification (Smooth Slide-Up In & Fade-Down Out)
  * ========================================================================== */
 
 .toast {
   position: fixed;
   left: 50%;
   bottom: 84px;
-  transform: translateX(-50%);
+  transform: translate(-50%, 16px) scale(0.96);
+  opacity: 0;
+  pointer-events: none;
   z-index: 100;
   max-width: calc(100vw - 32px);
   padding: 11px 18px;
@@ -1848,4 +2004,10 @@ body.scroll-locked {
   font-size: 13px;
   text-align: center;
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
+  transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.22s ease;
+}
+
+.toast.is-open {
+  transform: translate(-50%, 0) scale(1);
+  opacity: 1;
 }

@@ -1,14 +1,17 @@
 /**
  * ============================================================================
- * Couple Log Book v3.0.0 — 主應用程式邏輯 (原生手機體驗 + 離線自動補發佇列)
+ * Couple Log Book v3.1.0 — 主應用程式邏輯 (先落盤後上傳 + 待同步佇列 + 原生動畫)
  * ============================================================================
  */
 (function () {
-  const APP_VERSION = '3.0.0';
+  const APP_VERSION = '3.1.0';
   const SESSION_KEY = 'couple_logbook_session_v1';
   const DRAFT_KEY = 'couple_logbook_draft_v1';
   const SNAPSHOT_KV_KEY = 'snapshot_v1';
+  const PENDING_ACTIONS_KV_KEY = 'pending_actions_v1';
+  const PUSH_PREFS_CACHE_KV_KEY = 'push_prefs_cache_v1';
   const PUSH_PROMPT_DISMISSED_KEY = 'couple_logbook_push_prompt_dismissed_v1';
+  const TAB_ORDER = ['timeline', 'gallery', 'trash', 'settings'];
   const MOODS = ['🥰', '✨', '😋', '☕', '🌿', '🎉', '😴', '🥹'];
   const PRESET_COLORS = ['#E57C98', '#9E88DC', '#F09A7B', '#6DB3A8', '#74A9DF', '#D99B52'];
   const SPECIAL_MILESTONE_DAYS = [520, 521, 1314, 3344];
@@ -23,25 +26,34 @@
     entries: [],
     trash: [],
     outbox: [],
+    pendingActions: [],
     activeTab: 'timeline',
     authorFilter: 'all',
     tagFilter: 'all',
     searchQuery: '',
     photoDataMap: {},
     inFlightIds: new Set(),
-    // Smoothness & Lazy Loading (v3.0.0)
+    // Smoothness, Lazy Loading & Sync (v3.1.0)
     isSyncing: false,
     isFlushingOutbox: false,
+    isFlushingActions: false,
+    pushPrefsSyncTimer: null,
+    pushSyncHideTimer: null,
     thumbObserver: null,
     thumbQueue: new Set(),
     thumbFlushTimer: null,
-    // Pull-to-Refresh & Lightbox Gestures (v3.0.0)
+    // Gestures & Animated Modals (v3.1.0)
+    modalCloseTimers: {},
     ptrStartY: 0,
     ptrPullDist: 0,
     ptrActive: false,
+    composerDragStartY: 0,
+    composerDragDist: 0,
+    composerDragActive: false,
     lbTouchStartX: 0,
     lbTouchStartY: 0,
     lbTouchActive: false,
+    lbSwipeDir: 0,
     // Scroll lock & update checker
     isScrollLocked: false,
     scrollLockY: 0,
@@ -61,9 +73,11 @@
     draftExistingPhotos: [],
     draftNewFiles: [],
     isSubmitting: false,
-    // Lightbox
-    lightboxEntry: null,
-    lightboxIndex: 0
+    // Gallery & Lightbox (Gallery supports cross-post swiping; Timeline is per-post)
+    galleryFlatItems: [],
+    lightboxItems: [],
+    lightboxIndex: 0,
+    lightboxSource: 'timeline'
   };
 
   const $ = function (id) { return document.getElementById(id); };
@@ -79,6 +93,7 @@
     preventPinchZoom();
     bindEvents();
     bindPullToRefresh();
+    bindComposerDragDismiss();
     bindLightboxGestures();
     renderMoodPicker();
     renderPresetColors();
@@ -166,7 +181,7 @@
     });
     $('logout-btn').addEventListener('click', logout);
 
-    // 網絡狀態即時監聽（有返訊號自動補發離線佇列 + 靜默同步）
+    // 網絡狀態即時監聽（有返訊號自動補發離線佇列 + 待同步動作 + 靜默同步）
     window.addEventListener('offline', function () {
       updateNetworkBanner();
       updateComposerOfflineHint();
@@ -182,12 +197,17 @@
       }
     });
 
-    // 由背景切回前景時自動補發離線佇列 + 檢查網站更新（每 5 分鐘最多一次）
+    // 由背景切回前景時自動補發離線佇列 + 待同步動作 + 檢查網站更新
     document.addEventListener('visibilitychange', function () {
       if (document.visibilityState === 'visible') {
         updateNetworkBanner();
-        if (state.sessionToken && navigator.onLine && state.outbox.length > 0) {
-          flushOutbox(false);
+        if (state.sessionToken && navigator.onLine) {
+          if (state.outbox.length > 0) {
+            flushOutbox(false);
+          }
+          if (state.pendingActions.length > 0) {
+            flushPendingActions(null);
+          }
         }
         if (Date.now() - state.lastUpdateCheckAt > 5 * 60 * 1000) {
           checkForWebUpdate(false);
@@ -223,14 +243,14 @@
     });
 
     // Lightbox events
-    $('lightbox-close-btn').addEventListener('click', closeLightbox);
+    $('lightbox-close-btn').addEventListener('click', function () { closeLightbox(false); });
     $('lightbox-load-hd-btn').addEventListener('click', loadCurrentLightboxFullPhoto);
     $('lightbox-modal').addEventListener('click', function (e) {
-      if (e.target === $('lightbox-modal')) closeLightbox();
+      if (e.target === $('lightbox-modal')) closeLightbox(false);
     });
     document.addEventListener('keydown', function (e) {
       if (!$('lightbox-modal').classList.contains('hidden')) {
-        if (e.key === 'Escape') closeLightbox();
+        if (e.key === 'Escape') closeLightbox(false);
         if (e.key === 'ArrowLeft') stepLightbox(-1);
         if (e.key === 'ArrowRight') stepLightbox(1);
       }
@@ -238,8 +258,42 @@
   }
 
   /* ==========================================================================
-   * Global Loading Pop-up Overlay (with iOS Background Scroll Lock)
+   * Symmetric Modal Open/Close Animation Helpers & Loading Overlay
    * ======================================================================== */
+
+  function openAnimatedModal(id) {
+    const el = $(id);
+    if (!el) return;
+    if (state.modalCloseTimers[id]) {
+      clearTimeout(state.modalCloseTimers[id]);
+      delete state.modalCloseTimers[id];
+    }
+    if (!el.classList.contains('hidden') && el.classList.contains('is-open')) {
+      return;
+    }
+    el.classList.remove('hidden');
+    void el.offsetWidth;
+    el.classList.add('is-open');
+  }
+
+  function closeAnimatedModal(id, durationMs, onDone) {
+    const el = $(id);
+    if (!el) return;
+    if (state.modalCloseTimers[id]) {
+      clearTimeout(state.modalCloseTimers[id]);
+      delete state.modalCloseTimers[id];
+    }
+    if (el.classList.contains('hidden')) {
+      if (onDone) onDone();
+      return;
+    }
+    el.classList.remove('is-open');
+    state.modalCloseTimers[id] = setTimeout(function () {
+      delete state.modalCloseTimers[id];
+      el.classList.add('hidden');
+      if (onDone) onDone();
+    }, durationMs || 260);
+  }
 
   function lockBackgroundScroll() {
     if (state.isScrollLocked) return;
@@ -270,12 +324,11 @@
       fill.style.width = '0%';
     }
     lockBackgroundScroll();
-    $('loading-overlay').classList.remove('hidden');
+    openAnimatedModal('loading-overlay');
   }
 
   function hideLoading() {
-    $('loading-overlay').classList.add('hidden');
-    unlockBackgroundScroll();
+    closeAnimatedModal('loading-overlay', 220, unlockBackgroundScroll);
   }
 
   /* ==========================================================================
@@ -406,6 +459,7 @@
       hideLoginStatus();
       enterApp();
       await loadOutboxFromCache();
+      await loadPendingActionsFromCache();
       await fetchBootstrap(false);
     } catch (err) {
       showLoginStatus('error', '連線後端失敗：' + err.message);
@@ -422,7 +476,7 @@
       state.meta = saved.meta || state.meta;
       enterApp();
 
-      // v3.0.0：0 秒秒開 — 先從本機 IndexedDB 秒讀上次快照與離線待發送佇列
+      // 0 秒秒開：先從本機 IndexedDB 秒讀上次快照、離線佇列與待同步動作
       if (window.PhotoCache && window.PhotoCache.getKv) {
         const snapshot = await window.PhotoCache.getKv(SNAPSHOT_KV_KEY);
         if (snapshot && Array.isArray(snapshot.entries)) {
@@ -436,9 +490,10 @@
         }
       }
       await loadOutboxFromCache();
+      await loadPendingActionsFromCache();
       renderOutbox();
 
-      // 有訊號時在背景靜默補發離線回憶 + 同步最新雲端資料
+      // 有訊號時先自動續傳未完成嘅貼文／設定／派心，並背景同步最新雲端資料
       if (navigator.onLine) {
         if (state.outbox.length > 0) {
           flushOutbox(false);
@@ -478,6 +533,7 @@
     state.entries = [];
     state.trash = [];
     state.outbox = [];
+    state.pendingActions = [];
     state.photoDataMap = {};
     state.inFlightIds.clear();
     if (state.thumbObserver) {
@@ -514,7 +570,7 @@
   }
 
   /* ==========================================================================
-   * Network Status, Offline Outbox Queue & Auto-Sync (v3.0.0)
+   * Network Status, Write-Ahead Outbox & Pending Actions Queue (v3.1.0)
    * ======================================================================== */
 
   function isNetworkError(err) {
@@ -527,23 +583,38 @@
     const banner = $('network-banner');
     if (!banner) return;
 
-    if (state.isFlushingOutbox) {
+    const pendingCount = state.pendingActions.length;
+
+    if (state.isFlushingOutbox || state.isFlushingActions) {
       banner.className = 'network-banner syncing';
-      banner.textContent = '⏳ 訊號已恢復，正在自動補發離線回憶…';
+      banner.textContent = state.isFlushingOutbox
+        ? '⏳ 訊號已恢復，正在自動續傳未完成嘅回憶…'
+        : '⏳ 正在將本機待同步修改寫入 Google Sheet…';
       return;
     }
 
     if (!navigator.onLine) {
       banner.className = 'network-banner offline';
-      banner.textContent = state.outbox.length > 0
-        ? '✈️ 目前離線模式（' + state.outbox.length + ' 篇回憶等待訊號自動補發）'
-        : '✈️ 目前無訊號：仍可瀏覽已快取回憶，亦可先寫低新回憶稍後自動補發';
+      if (state.outbox.length > 0 || pendingCount > 0) {
+        const parts = [];
+        if (state.outbox.length > 0) parts.push(state.outbox.length + ' 篇回憶');
+        if (pendingCount > 0) parts.push(pendingCount + ' 項設定／心心');
+        banner.textContent = '✈️ 目前離線模式（' + parts.join('、') + '待有訊號自動同步）';
+      } else {
+        banner.textContent = '✈️ 目前無訊號：仍可瀏覽已快取回憶，亦可先寫低新回憶稍後自動補發';
+      }
       return;
     }
 
     if (state.outbox.length > 0) {
       banner.className = 'network-banner syncing';
-      banner.textContent = '📦 有 ' + state.outbox.length + ' 篇離線回憶等待補發，點「立即重試」或下拉可即刻傳送';
+      banner.textContent = '📦 有 ' + state.outbox.length + ' 篇未完成回憶等待續傳，點「立即重試」或下拉可即刻傳送';
+      return;
+    }
+
+    if (pendingCount > 0) {
+      banner.className = 'network-banner syncing';
+      banner.textContent = '⏳ 有 ' + pendingCount + ' 項變更等待同步至 Google Sheet…';
       return;
     }
 
@@ -555,6 +626,140 @@
     const hint = $('composer-offline-hint');
     if (!hint) return;
     hint.classList.toggle('hidden', navigator.onLine);
+  }
+
+  function setPushSyncPill(mode, text) {
+    const pill = $('push-sync-pill');
+    if (!pill) return;
+    clearTimeout(state.pushSyncHideTimer);
+    if (!mode) {
+      pill.className = 'sync-pill hidden';
+      pill.textContent = '';
+      return;
+    }
+    pill.className = 'sync-pill ' + mode;
+    pill.textContent = text;
+    if (mode === 'saved') {
+      state.pushSyncHideTimer = setTimeout(function () {
+        pill.className = 'sync-pill hidden';
+        pill.textContent = '';
+      }, 2400);
+    }
+  }
+
+  async function loadPendingActionsFromCache() {
+    if (!window.PhotoCache || !window.PhotoCache.getKv) {
+      state.pendingActions = [];
+      return;
+    }
+    const list = await window.PhotoCache.getKv(PENDING_ACTIONS_KV_KEY);
+    state.pendingActions = Array.isArray(list) ? list : [];
+  }
+
+  async function savePendingActionsToCache() {
+    if (!window.PhotoCache || !window.PhotoCache.setKv) return;
+    try {
+      await window.PhotoCache.setKv(PENDING_ACTIONS_KV_KEY, state.pendingActions);
+    } catch (e) {}
+  }
+
+  async function upsertPendingAction(action) {
+    const record = Object.assign({
+      id: 'act_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
+      createdAt: Date.now()
+    }, action);
+
+    state.pendingActions = state.pendingActions.filter(function (item) {
+      if (record.type === 'toggle_like' && item.type === 'toggle_like' && item.entryId === record.entryId) {
+        return false;
+      }
+      if (record.type === 'push_prefs' && item.type === 'push_prefs' && item.endpoint === record.endpoint) {
+        return false;
+      }
+      return true;
+    });
+    state.pendingActions.push(record);
+    await savePendingActionsToCache();
+    updateNetworkBanner();
+    return record;
+  }
+
+  async function removePendingAction(predicate) {
+    const before = state.pendingActions.length;
+    state.pendingActions = state.pendingActions.filter(function (item) { return !predicate(item); });
+    if (state.pendingActions.length !== before) {
+      await savePendingActionsToCache();
+      updateNetworkBanner();
+    }
+  }
+
+  /**
+   * 沖洗輕量待同步佇列（通知偏好 & 派心心）
+   * - push_prefs 係覆寫式（天然冪等），隨時可直接補傳。
+   * - toggle_like 會配合 bootstrapEntries 核對雲端目前狀態，只喺未一致時先呼叫 toggle_like，
+   *   即使上一次喺傳輸中途被殺 App 亦 100% 唔會重複反轉！
+   */
+  async function flushPendingActions(bootstrapEntriesOptional) {
+    if (state.isFlushingActions || !state.sessionToken || !navigator.onLine) return;
+    if (state.pendingActions.length === 0) return;
+
+    state.isFlushingActions = true;
+    updateNetworkBanner();
+
+    let needBootstrapForLikes = false;
+
+    try {
+      const snapshot = state.pendingActions.slice();
+      for (let i = 0; i < snapshot.length; i++) {
+        const act = snapshot[i];
+
+        if (act.type === 'push_prefs') {
+          setPushSyncPill('syncing', '⏳ 同步中…');
+          const res = await apiPost('update_push_prefs', {
+            endpoint: act.endpoint,
+            prefs: act.prefs
+          });
+          if (res.ok) {
+            await removePendingAction(function (x) { return x.id === act.id; });
+            setPushSyncPill('saved', '✅ 已同步');
+          }
+        } else if (act.type === 'toggle_like') {
+          if (!Array.isArray(bootstrapEntriesOptional)) {
+            needBootstrapForLikes = true;
+            continue;
+          }
+          const myEmail = state.user ? state.user.email.toLowerCase() : '';
+          const srvEntry = bootstrapEntriesOptional.find(function (e) { return e.id === act.entryId; });
+          if (!srvEntry || !myEmail) {
+            await removePendingAction(function (x) { return x.id === act.id; });
+            continue;
+          }
+          const srvLiked = (srvEntry.likedBy || []).indexOf(myEmail) !== -1;
+          if (srvLiked === Boolean(act.desiredLiked)) {
+            // 上次離線／殺 App 前其實已經成功寫入雲端，直接清走佇列免重覆反轉
+            await removePendingAction(function (x) { return x.id === act.id; });
+          } else {
+            const likeRes = await apiPost('toggle_like', { id: act.entryId });
+            if (likeRes.ok && Array.isArray(likeRes.likedBy)) {
+              srvEntry.likedBy = likeRes.likedBy;
+              await removePendingAction(function (x) { return x.id === act.id; });
+            }
+          }
+        }
+      }
+    } catch (err) {
+      if (isNetworkError(err)) {
+        const hasPendingPrefs = state.pendingActions.some(function (x) { return x.type === 'push_prefs'; });
+        if (hasPendingPrefs) setPushSyncPill('queued', '📦 待連線同步');
+      }
+    } finally {
+      state.isFlushingActions = false;
+      updateNetworkBanner();
+    }
+
+    if (needBootstrapForLikes && !state.isSyncing && navigator.onLine) {
+      fetchBootstrap(false);
+    }
   }
 
   async function loadOutboxFromCache() {
@@ -596,13 +801,13 @@
     }
     if (descEl) {
       descEl.textContent = count > 0
-        ? '目前有 ' + count + ' 篇回憶安全暫存於手機本機，有返訊號就會自動補發上 Google Sheet 與 Google Drive。'
-        : '無訊號時發佈嘅回憶（連同相片）會自動暫存喺本機，有返訊號即時自動補發上雲端。';
+        ? '目前有 ' + count + ' 篇回憶安全暫存於手機本機，有返訊號或下次開 App 就會自動續傳上雲端。'
+        : '發佈回憶前會先安全落盤喺手機，就算無訊號或中途誤閂 App，下次打開亦會自動續傳上雲端。';
     }
     if (flushBtn) {
       flushBtn.classList.toggle('hidden', count === 0);
       flushBtn.disabled = state.isFlushingOutbox || !navigator.onLine;
-      flushBtn.textContent = state.isFlushingOutbox ? '⏳ 正在補發中…' : ('立即補發 ' + count + ' 篇待發送回憶');
+      flushBtn.textContent = state.isFlushingOutbox ? '⏳ 正在續傳中…' : ('立即續傳 ' + count + ' 篇待發送回憶');
     }
 
     if (listEl) {
@@ -620,10 +825,14 @@
           (item.remainingPhotos || []).forEach(function (p) {
             if (p.thumbDataUrl) thumbs.push(p.thumbDataUrl);
           });
-          const photoCount = (item.uploadedPhotos || []).length + (item.remainingPhotos || []).length;
+          const uploadedCount = (item.uploadedPhotos || []).length;
+          const remainingCount = (item.remainingPhotos || []).length;
+          const photoCount = uploadedCount + remainingCount;
           const badgeText = state.isFlushingOutbox
-            ? '↻ 正在補發上雲端…'
-            : (navigator.onLine ? '⏳ 等待重試補發' : '⏳ 等待訊號自動發佈');
+            ? '↻ 正在自動續傳上雲端…'
+            : (navigator.onLine
+                ? (uploadedCount > 0 && remainingCount > 0 ? '⏳ 已傳 ' + uploadedCount + '/' + photoCount + ' 張，待續傳' : '⏳ 等待重試補發')
+                : '⏳ 等待訊號自動發佈');
 
           return (
             '<article class="outbox-card">' +
@@ -640,7 +849,7 @@
                   }).join('') + '</div>'
                 : '') +
               '<div class="outbox-actions">' +
-                '<button type="button" class="btn-sm btn-primary" data-outbox-retry="' + escapeAttr(item.id) + '"' + (state.isFlushingOutbox ? ' disabled' : '') + '>立即重試</button>' +
+                '<button type="button" class="btn-sm btn-primary" data-outbox-retry="' + escapeAttr(item.id) + '"' + (state.isFlushingOutbox ? ' disabled' : '') + '>立即續傳</button>' +
                 '<button type="button" class="btn-sm btn-ghost" data-outbox-delete="' + escapeAttr(item.id) + '"' + (state.isFlushingOutbox ? ' disabled' : '') + '>刪除草稿</button>' +
               '</div>' +
             '</article>'
@@ -672,7 +881,7 @@
   }
 
   async function flushOutbox(isManual) {
-    if (state.isFlushingOutbox || !state.sessionToken) return;
+    if (state.isFlushingOutbox || state.isSubmitting || !state.sessionToken) return;
     if (state.outbox.length === 0) {
       if (isManual) showToast('目前沒有待發送的離線回憶');
       return;
@@ -686,7 +895,7 @@
     renderOutbox();
 
     let sentCount = 0;
-    const queue = state.outbox.slice().reverse(); // 先入先出順序補發
+    const queue = state.outbox.slice().reverse(); // 先入先出順序續傳
 
     try {
       for (let q = 0; q < queue.length; q++) {
@@ -694,7 +903,7 @@
         const uploadedPhotos = (item.uploadedPhotos || []).slice();
         const remaining = (item.remainingPhotos || []).slice();
 
-        // 逐張補傳未完成上傳嘅相片，每完成一張即保存進度避免斷線重複上傳
+        // 逐張續傳未完成上傳嘅相片，每完成一張即保存進度避免斷線／殺 App 重複上傳
         while (remaining.length > 0) {
           const prepared = remaining[0];
           const uploadRes = await apiPost('upload_photo', {
@@ -759,7 +968,7 @@
 
       if (sentCount > 0) {
         renderAll();
-        showToast('✨ 已自動補發 ' + sentCount + ' 篇離線回憶上雲端！');
+        showToast('✨ 已自動續傳 ' + sentCount + ' 篇回憶上雲端！');
       }
     } catch (err) {
       if (isManual) {
@@ -834,6 +1043,11 @@
         '</div>';
     }
     try {
+      // 先補傳通知偏好等冪等設定，確保設定頁唔會讀返舊值
+      if (state.pendingActions.some(function (a) { return a.type === 'push_prefs'; })) {
+        await flushPendingActions(null);
+      }
+
       const res = await apiPost('get_bootstrap', {});
       if (!res.ok) {
         showToast(res.message || '同步失敗');
@@ -841,7 +1055,14 @@
       }
       state.user = res.user;
       state.meta = res.meta || state.meta;
-      state.entries = res.entries || [];
+
+      const serverEntries = res.entries || [];
+      // 喺覆蓋畫面之前，先核對並補傳任何未完成嘅「派心心」動作（保證冪等零反轉）
+      if (state.pendingActions.some(function (a) { return a.type === 'toggle_like'; })) {
+        await flushPendingActions(serverEntries);
+      }
+
+      state.entries = serverEntries;
       state.trash = Array.isArray(res.trash) ? res.trash : [];
       persistSession();
       saveSnapshotToCache();
@@ -941,7 +1162,7 @@
   }
 
   /* ==========================================================================
-   * Header & Bottom Tab Bar Navigation
+   * Header & Bottom Tab Bar Navigation (Directional Slide Transitions)
    * ======================================================================== */
 
   function renderHeader() {
@@ -992,15 +1213,24 @@
   }
 
   function setActiveTab(tab) {
+    const prevIdx = TAB_ORDER.indexOf(state.activeTab);
+    const nextIdx = TAB_ORDER.indexOf(tab);
     const changed = state.activeTab !== tab;
     state.activeTab = tab;
-    const tabs = ['timeline', 'gallery', 'trash', 'settings'];
-    tabs.forEach(function (t) {
+
+    TAB_ORDER.forEach(function (t) {
+      const panel = $('panel-' + t);
       $('tab-' + t).classList.toggle('active', t === tab);
-      $('panel-' + t).classList.toggle('hidden', t !== tab);
+      panel.classList.remove('panel-enter-right', 'panel-enter-left');
+      panel.classList.toggle('hidden', t !== tab);
     });
 
     if (changed) {
+      const activePanel = $('panel-' + tab);
+      if (activePanel && prevIdx !== -1 && nextIdx !== -1) {
+        void activePanel.offsetWidth;
+        activePanel.classList.add(nextIdx > prevIdx ? 'panel-enter-right' : 'panel-enter-left');
+      }
       window.scrollTo(0, 0);
     }
 
@@ -1020,11 +1250,12 @@
   function toggleSearchDrawer() {
     const drawer = $('search-drawer');
     const btn = $('toggle-search-btn');
-    const willOpen = drawer.classList.contains('hidden');
-    drawer.classList.toggle('hidden', !willOpen);
+    const willOpen = !drawer.classList.contains('is-open');
+    drawer.classList.toggle('is-open', willOpen);
+    drawer.setAttribute('aria-hidden', willOpen ? 'false' : 'true');
     btn.classList.toggle('active', willOpen);
     if (willOpen) {
-      $('search-input').focus();
+      setTimeout(function () { $('search-input').focus(); }, 180);
     }
   }
 
@@ -1234,11 +1465,14 @@
     $('gallery-count-label').textContent = '共 ' + totalPhotos + ' 張相片';
 
     if (totalPhotos === 0) {
+      state.galleryFlatItems = [];
       container.innerHTML = '<div class="empty-state"><div class="empty-icon">📷</div><div>相簿牆仲未有相片，上傳你哋嘅第一張合照啦！</div></div>';
       return;
     }
 
     const months = Object.keys(groups).sort(function (a, b) { return b.localeCompare(a); });
+    const flatItems = [];
+
     container.innerHTML = months.map(function (m) {
       const items = groups[m];
       const titleLabel = /^\d{4}-\d{2}$/.test(m) ? m.slice(0, 4) + ' 年 ' + Number(m.slice(5, 7)) + ' 月' : m;
@@ -1247,8 +1481,10 @@
           '<h3 class="gallery-month-title"><span>' + escapeHtml(titleLabel) + '</span><span class="count-label">' + items.length + ' 張</span></h3>' +
           '<div class="gallery-grid">' +
             items.map(function (item) {
+              const flatIdx = flatItems.length;
+              flatItems.push({ entry: item.entry, photo: item.photo });
               return (
-                '<div class="gallery-item" data-open-lightbox="' + escapeAttr(item.entry.id) + '" data-photo-idx="' + item.idx + '">' +
+                '<div class="gallery-item" data-gallery-idx="' + flatIdx + '">' +
                   renderPrivateImgTag(item.photo.thumbId, item.entry.title || '相片') +
                   '<span class="gallery-date-badge">' + escapeHtml(item.entry.date.slice(5)) + '</span>' +
                 '</div>'
@@ -1259,9 +1495,11 @@
       );
     }).join('');
 
-    container.querySelectorAll('[data-open-lightbox]').forEach(function (el) {
+    state.galleryFlatItems = flatItems;
+
+    container.querySelectorAll('[data-gallery-idx]').forEach(function (el) {
       el.addEventListener('click', function () {
-        openLightbox(el.getAttribute('data-open-lightbox'), Number(el.getAttribute('data-photo-idx')));
+        openGalleryLightbox(Number(el.getAttribute('data-gallery-idx')));
       });
     });
 
@@ -1334,7 +1572,7 @@
   }
 
   async function restoreFromTrash(entryId) {
-    showLoading('正在還原回憶…', '同步更新 Google Sheet 中');
+    showLoading('正在還原回憶…', '同步更新 Google Sheet 中（請勿關閉 App）');
     try {
       const res = await apiPost('restore_entry', { id: entryId });
       hideLoading();
@@ -1365,7 +1603,7 @@
 
     if (!window.confirm(msg)) return;
 
-    showLoading('正在永久刪除…', '正在移除 Google Sheet 紀錄與雲端相片');
+    showLoading('正在永久刪除…', '正在移除 Google Sheet 紀錄與雲端相片（請勿關閉 App）');
     try {
       const res = await apiPost('permanent_delete_entry', { id: entryId });
       hideLoading();
@@ -1394,7 +1632,7 @@
     if (!window.confirm('⚠️ 確定要清空整個垃圾桶（共 ' + state.trash.length + ' 篇）嗎？\n\n所有垃圾桶內的 Google Sheet 紀錄及對應雲端相片都會被永久刪除！')) {
       return;
     }
-    showLoading('正在清空垃圾桶…', '正在清理 Google Sheet 與雲端相片');
+    showLoading('正在清空垃圾桶…', '正在清理 Google Sheet 與雲端相片（請勿關閉 App）');
     try {
       const res = await apiPost('empty_trash', {});
       hideLoading();
@@ -1472,7 +1710,7 @@
       return;
     }
 
-    showLoading('正在儲存設定…', '同步寫入 Google Sheet Config 分頁');
+    showLoading('正在儲存設定…', '同步寫入 Google Sheet Config 分頁（請勿關閉 App）');
     try {
       const res = await apiPost('update_config', {
         coupleTitle: coupleTitle,
@@ -1502,7 +1740,7 @@
   }
 
   /* ==========================================================================
-   * Native PWA Web Push & Next Milestone Countdown (v2.2.0)
+   * Native PWA Web Push & Next Milestone Countdown (Option B Instant Persist)
    * ======================================================================== */
 
   async function registerServiceWorker() {
@@ -1536,19 +1774,18 @@
         return;
       }
       lockBackgroundScroll();
-      $('push-prompt-modal').classList.remove('hidden');
+      openAnimatedModal('push-prompt-modal');
     } catch (e) {}
   }
 
   function closePushPromptModal() {
-    $('push-prompt-modal').classList.add('hidden');
-    unlockBackgroundScroll();
+    closeAnimatedModal('push-prompt-modal', 220, unlockBackgroundScroll);
   }
 
   function handlePushPromptEnable() {
     // 必須保持同步呼叫 togglePushSubscription，先符合 iOS Safari 用戶點擊手勢要求
     try { localStorage.setItem(PUSH_PROMPT_DISMISSED_KEY, '1'); } catch (e) {}
-    $('push-prompt-modal').classList.add('hidden');
+    closeAnimatedModal('push-prompt-modal', 180);
     togglePushSubscription();
   }
 
@@ -1623,6 +1860,14 @@
     el.classList.remove('hidden');
   }
 
+  function applyPushPrefsToUi(prefs) {
+    if (!prefs) return;
+    $('push-pref-entry').checked = Boolean(prefs.notifyNewEntry);
+    $('push-pref-like').checked = Boolean(prefs.notifyLike);
+    $('push-pref-anniv').checked = Boolean(prefs.notifyAnniversary);
+    $('push-pref-discreet').checked = Boolean(prefs.discreetPreview);
+  }
+
   async function refreshPushUi() {
     const statusEl = $('push-status-text');
     const prefsGroup = $('push-prefs-group');
@@ -1678,12 +1923,54 @@
         return;
       }
 
+      // 方案 B：先秒讀本機快取的通知偏好（即使剛改完即閂 App 重開亦絕不打回原形）
+      const pendingPrefAct = sub ? state.pendingActions.find(function (a) {
+        return a.type === 'push_prefs' && a.endpoint === sub.endpoint;
+      }) : null;
+
+      if (sub && window.PhotoCache && window.PhotoCache.getKv) {
+        const cachedPref = await window.PhotoCache.getKv(PUSH_PREFS_CACHE_KV_KEY);
+        if (cachedPref && cachedPref.endpoint === sub.endpoint && cachedPref.prefs) {
+          applyPushPrefsToUi(cachedPref.prefs);
+        }
+      }
+
+      if (pendingPrefAct) {
+        applyPushPrefsToUi(pendingPrefAct.prefs);
+        if (navigator.onLine) {
+          setPushSyncPill('syncing', '⏳ 補傳設定中…');
+          await flushPendingActions(null);
+        } else {
+          setPushSyncPill('queued', '📦 待連線同步');
+        }
+      }
+
+      if (!navigator.onLine) {
+        if (sub) {
+          statusEl.textContent = '✅ 本裝置已開啟原生手機通知（離線顯示本機設定）。';
+          prefsGroup.classList.remove('hidden');
+          testBtn.classList.add('hidden');
+          toggleBtn.className = 'btn-lg btn-danger-outline';
+          toggleBtn.textContent = '關閉本裝置手機通知';
+        } else {
+          statusEl.textContent = '✈️ 目前無訊號，連上網後即可設定手機通知。';
+        }
+        return;
+      }
+
       const res = await apiPost('get_push_status', { endpoint: sub ? sub.endpoint : '' });
-      if (res.ok && res.prefs) {
-        $('push-pref-entry').checked = Boolean(res.prefs.notifyNewEntry);
-        $('push-pref-like').checked = Boolean(res.prefs.notifyLike);
-        $('push-pref-anniv').checked = Boolean(res.prefs.notifyAnniversary);
-        $('push-pref-discreet').checked = Boolean(res.prefs.discreetPreview);
+      const stillPending = sub && state.pendingActions.some(function (a) {
+        return a.type === 'push_prefs' && a.endpoint === sub.endpoint;
+      });
+      if (res.ok && res.prefs && !stillPending) {
+        applyPushPrefsToUi(res.prefs);
+        if (sub && window.PhotoCache && window.PhotoCache.setKv) {
+          window.PhotoCache.setKv(PUSH_PREFS_CACHE_KV_KEY, {
+            endpoint: sub.endpoint,
+            prefs: res.prefs,
+            updatedAt: Date.now()
+          });
+        }
       }
 
       if (sub && res.ok && res.subscribedThisDevice) {
@@ -1734,12 +2021,14 @@
   async function togglePushSubscription() {
     if (state.pushSubscription) {
       // 取消訂閱
-      showLoading('正在關閉通知…', '正在移除本裝置的推播訂閱');
+      showLoading('正在關閉通知…', '正在移除本裝置的推播訂閱（請勿關閉 App）');
       try {
         const endpoint = state.pushSubscription.endpoint;
+        await removePendingAction(function (a) { return a.type === 'push_prefs' && a.endpoint === endpoint; });
         await apiPost('delete_push_sub', { endpoint: endpoint });
         await state.pushSubscription.unsubscribe();
         state.pushSubscription = null;
+        setPushSyncPill('', '');
         hideLoading();
         await refreshPushUi();
         showToast('已關閉本裝置手機通知');
@@ -1751,7 +2040,7 @@
     }
 
     // 開啟訂閱
-    showLoading('正在開啟手機通知…', '請在系統彈窗按「允許」');
+    showLoading('正在開啟手機通知…', '請在系統彈窗按「允許」（請勿關閉 App）');
     try {
       const perm = await Notification.requestPermission();
       if (perm !== 'granted') {
@@ -1773,17 +2062,25 @@
       });
       state.pushSubscription = sub;
 
+      const prefs = readPushPrefsFromUi();
       const deviceLabel = isIosDevice() ? 'iPhone / iPad' : (/Android/i.test(navigator.userAgent) ? 'Android 手機' : '電腦瀏覽器');
       const res = await apiPost('save_push_sub', {
         subscription: sub.toJSON(),
         deviceLabel: deviceLabel,
-        prefs: readPushPrefsFromUi()
+        prefs: prefs
       });
 
       hideLoading();
       if (!res.ok) {
         showToast(res.message || '儲存推播訂閱失敗');
         return;
+      }
+      if (window.PhotoCache && window.PhotoCache.setKv) {
+        window.PhotoCache.setKv(PUSH_PREFS_CACHE_KV_KEY, {
+          endpoint: sub.endpoint,
+          prefs: prefs,
+          updatedAt: Date.now()
+        });
       }
       await refreshPushUi();
       showToast('已成功開啟本裝置手機通知 🔔');
@@ -1795,17 +2092,35 @@
 
   async function savePushPreferences() {
     if (!state.pushSubscription) return;
-    try {
-      const res = await apiPost('update_push_prefs', {
-        endpoint: state.pushSubscription.endpoint,
-        prefs: readPushPrefsFromUi()
+    const endpoint = state.pushSubscription.endpoint;
+    const prefs = readPushPrefsFromUi();
+
+    // 方案 B：0.01 秒即時落盤本機快取 + 寫入待同步佇列（即閂 App 再開亦絕不打回原形）
+    if (window.PhotoCache && window.PhotoCache.setKv) {
+      await window.PhotoCache.setKv(PUSH_PREFS_CACHE_KV_KEY, {
+        endpoint: endpoint,
+        prefs: prefs,
+        updatedAt: Date.now()
       });
-      if (res.ok) {
-        showToast('已更新通知偏好 ✨');
-      }
-    } catch (err) {
-      showToast('更新通知偏好失敗：' + err.message);
     }
+    await upsertPendingAction({
+      type: 'push_prefs',
+      endpoint: endpoint,
+      prefs: prefs
+    });
+
+    if (!navigator.onLine) {
+      setPushSyncPill('queued', '📦 待連線同步');
+      showToast('已暫存通知設定，有返訊號即時自動同步 ✈️');
+      return;
+    }
+
+    setPushSyncPill('syncing', '⏳ 儲存中…');
+    // 輕微合併 280ms 內連續撥動嘅多個開關，減少多餘請求
+    clearTimeout(state.pushPrefsSyncTimer);
+    state.pushPrefsSyncTimer = setTimeout(function () {
+      flushPendingActions(null);
+    }, 280);
   }
 
   async function sendTestPushNotification() {
@@ -1989,56 +2304,77 @@
   }
 
   /* ==========================================================================
-   * Lightbox Viewer (Swipe Left/Right + Swipe Down to Close + Manual HD)
+   * Lightbox Viewer (Gallery All-Photos Swipe + Timeline Per-Post + Live Gestures)
    * ======================================================================== */
 
   function bindLightboxGestures() {
+    const modal = $('lightbox-modal');
     const stage = $('lightbox-stage');
     const imgEl = $('lightbox-img');
-    if (!stage || !imgEl) return;
+    if (!modal || !stage || !imgEl) return;
 
     stage.addEventListener('touchstart', function (e) {
-      if (!state.lightboxEntry || e.touches.length !== 1) return;
+      if (!state.lightboxItems.length || e.touches.length !== 1) return;
       state.lbTouchStartX = e.touches[0].clientX;
       state.lbTouchStartY = e.touches[0].clientY;
       state.lbTouchActive = true;
+      imgEl.classList.remove('lb-slide-right', 'lb-slide-left');
       imgEl.style.transition = 'none';
+      modal.style.transition = 'none';
     }, { passive: true });
 
     stage.addEventListener('touchmove', function (e) {
       if (!state.lbTouchActive || e.touches.length !== 1) return;
       const dx = e.touches[0].clientX - state.lbTouchStartX;
       const dy = e.touches[0].clientY - state.lbTouchStartY;
-      if (Math.abs(dx) > Math.abs(dy) && state.lightboxEntry && state.lightboxEntry.photos.length > 1) {
-        imgEl.style.transform = 'translateX(' + Math.round(dx * 0.45) + 'px)';
+      if (Math.abs(dx) > Math.abs(dy) && state.lightboxItems.length > 1) {
+        imgEl.style.transform = 'translateX(' + Math.round(dx * 0.55) + 'px)';
+        modal.style.backgroundColor = '';
       } else if (dy > 0) {
-        imgEl.style.transform = 'translateY(' + Math.round(dy * 0.5) + 'px)';
+        const pull = Math.min(260, dy);
+        const scale = Math.max(0.84, 1 - pull / 1200);
+        const alpha = Math.max(0.32, 0.95 - (pull / 260) * 0.62);
+        imgEl.style.transform = 'translateY(' + Math.round(dy * 0.68) + 'px) scale(' + scale.toFixed(3) + ')';
+        modal.style.backgroundColor = 'rgba(25, 19, 24, ' + alpha.toFixed(2) + ')';
       }
     }, { passive: true });
 
     function finishSwipe(e) {
       if (!state.lbTouchActive) return;
       state.lbTouchActive = false;
-      imgEl.style.transition = 'transform 0.18s ease';
-      imgEl.style.transform = '';
+      modal.style.transition = '';
 
       const touch = (e.changedTouches && e.changedTouches[0]) || null;
-      if (!touch || !state.lightboxEntry) return;
+      if (!touch || !state.lightboxItems.length) {
+        imgEl.style.transition = '';
+        imgEl.style.transform = '';
+        modal.style.backgroundColor = '';
+        return;
+      }
       const dx = touch.clientX - state.lbTouchStartX;
       const dy = touch.clientY - state.lbTouchStartY;
-      const photoCount = (state.lightboxEntry.photos || []).length;
+      const photoCount = state.lightboxItems.length;
 
       if (photoCount > 1 && Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.15) {
+        imgEl.style.transition = '';
+        imgEl.style.transform = '';
+        modal.style.backgroundColor = '';
         stepLightbox(dx < 0 ? 1 : -1);
       } else if (dy > 75 && dy > Math.abs(dx) * 1.15) {
-        closeLightbox();
+        closeLightbox(true);
+      } else {
+        imgEl.style.transition = 'transform 0.22s cubic-bezier(0.22, 1, 0.36, 1)';
+        imgEl.style.transform = '';
+        modal.style.backgroundColor = '';
       }
     }
 
     stage.addEventListener('touchend', finishSwipe, { passive: true });
     stage.addEventListener('touchcancel', function () {
       state.lbTouchActive = false;
-      imgEl.style.transition = 'transform 0.18s ease';
+      modal.style.transition = '';
+      modal.style.backgroundColor = '';
+      imgEl.style.transition = 'transform 0.22s cubic-bezier(0.22, 1, 0.36, 1)';
       imgEl.style.transform = '';
     }, { passive: true });
   }
@@ -2046,39 +2382,81 @@
   async function openLightbox(entryId, photoIndex) {
     const entry = state.entries.find(function (e) { return e.id === entryId; });
     if (!entry || !entry.photos || !entry.photos.length) return;
-    state.lightboxEntry = entry;
-    state.lightboxIndex = Math.max(0, Math.min(photoIndex, entry.photos.length - 1));
-    $('lightbox-modal').classList.remove('hidden');
+    state.lightboxSource = 'timeline';
+    state.lightboxItems = entry.photos.map(function (p) { return { entry: entry, photo: p }; });
+    state.lightboxIndex = Math.max(0, Math.min(photoIndex, state.lightboxItems.length - 1));
+    state.lbSwipeDir = 0;
+    const modal = $('lightbox-modal');
+    const imgEl = $('lightbox-img');
+    modal.style.backgroundColor = '';
+    imgEl.style.transition = '';
+    imgEl.style.transform = '';
+    openAnimatedModal('lightbox-modal');
+    await renderLightboxPhoto();
+  }
+
+  async function openGalleryLightbox(flatIndex) {
+    if (!state.galleryFlatItems || !state.galleryFlatItems.length) return;
+    state.lightboxSource = 'gallery';
+    state.lightboxItems = state.galleryFlatItems.slice();
+    state.lightboxIndex = Math.max(0, Math.min(flatIndex, state.lightboxItems.length - 1));
+    state.lbSwipeDir = 0;
+    const modal = $('lightbox-modal');
+    const imgEl = $('lightbox-img');
+    modal.style.backgroundColor = '';
+    imgEl.style.transition = '';
+    imgEl.style.transform = '';
+    openAnimatedModal('lightbox-modal');
     await renderLightboxPhoto();
   }
 
   function stepLightbox(delta) {
-    if (!state.lightboxEntry) return;
-    const len = state.lightboxEntry.photos.length;
+    const len = state.lightboxItems.length;
+    if (len <= 1) return;
+    state.lbSwipeDir = delta > 0 ? 1 : -1;
     state.lightboxIndex = (state.lightboxIndex + delta + len) % len;
     renderLightboxPhoto();
   }
 
+  function preloadLightboxNeighbors() {
+    const len = state.lightboxItems.length;
+    if (len <= 1) return;
+    const prevIdx = (state.lightboxIndex - 1 + len) % len;
+    const nextIdx = (state.lightboxIndex + 1) % len;
+    [prevIdx, nextIdx].forEach(function (i) {
+      const item = state.lightboxItems[i];
+      if (item && item.photo && item.photo.thumbId) {
+        queueThumbnailFetch(item.photo.thumbId);
+      }
+    });
+  }
+
   async function renderLightboxPhoto() {
-    const entry = state.lightboxEntry;
-    const photos = entry.photos;
-    const photo = photos[state.lightboxIndex];
+    const current = state.lightboxItems[state.lightboxIndex];
+    if (!current) return;
+    const entry = current.entry;
+    const photo = current.photo;
+    const totalCount = state.lightboxItems.length;
+    const idxSnap = state.lightboxIndex;
+    const photoIdSnap = photo.thumbId || photo.fullId;
     const author = resolveUserDisplay(entry.authorEmail, entry.authorName);
 
     $('lightbox-meta').textContent =
       entry.date.replace(/-/g, ' / ') + ' · ' + author.name +
       (entry.location ? ' · ' + entry.location : '') +
-      ' (' + (state.lightboxIndex + 1) + ' / ' + photos.length + ')';
+      ' (' + (state.lightboxIndex + 1) + ' / ' + totalCount + ')';
 
     $('lightbox-caption').textContent = [entry.title, entry.content].filter(Boolean).join(' — ');
 
     const swipeHint = $('lightbox-swipe-hint');
     if (swipeHint) {
-      swipeHint.textContent = photos.length > 1 ? '左右掃換相 · 向下掃關閉' : '向下掃關閉大圖';
+      swipeHint.textContent = totalCount > 1
+        ? (state.lightboxSource === 'gallery' ? '左右掃瀏覽全相簿 · 向下掃關閉' : '左右掃換相 · 向下掃關閉')
+        : '向下掃關閉大圖';
     }
 
     const nav = $('lightbox-nav');
-    if (photos.length > 1) {
+    if (totalCount > 1) {
       nav.innerHTML =
         '<button type="button" class="btn-sm btn-lightbox" id="lb-prev">← 上一張</button>' +
         '<button type="button" class="btn-sm btn-lightbox" id="lb-next">下一張 →</button>';
@@ -2093,11 +2471,24 @@
     const loadHdBtn = $('lightbox-load-hd-btn');
     const dlEl = $('lightbox-download');
 
+    // 套用左右滑動切換動畫
+    imgEl.classList.remove('lb-slide-right', 'lb-slide-left');
+    if (state.lbSwipeDir !== 0) {
+      void imgEl.offsetWidth;
+      imgEl.classList.add(state.lbSwipeDir > 0 ? 'lb-slide-right' : 'lb-slide-left');
+      state.lbSwipeDir = 0;
+    }
+
+    // 靜默預載前一張及後一張縮圖，跨 Post 掃相零黑屏
+    preloadLightboxNeighbors();
+
     // 先檢查高清原圖是否已在本機快取（如已快取直接顯示原圖，免重下載）
     let fullUrl = state.photoDataMap[photo.fullId];
     if (!fullUrl && window.PhotoCache) {
       fullUrl = await window.PhotoCache.get(photo.fullId);
     }
+
+    if (!state.lightboxItems[idxSnap] || state.lightboxIndex !== idxSnap) return;
 
     if (fullUrl) {
       state.photoDataMap[photo.fullId] = fullUrl;
@@ -2110,28 +2501,51 @@
       return;
     }
 
-    // 預設先顯示輕量縮圖，由用戶按「✨ 載入高清原圖」決定是否下載原圖
+    // 預設先顯示輕量縮圖；若相簿尚未捲到該格而未快取，即刻向雲端補拉這張縮圖
     let thumbUrl = state.photoDataMap[photo.thumbId];
     if (!thumbUrl && window.PhotoCache) {
       thumbUrl = await window.PhotoCache.get(photo.thumbId);
       if (thumbUrl) state.photoDataMap[photo.thumbId] = thumbUrl;
     }
+
+    if (!state.lightboxItems[idxSnap] || state.lightboxIndex !== idxSnap) return;
+
     if (thumbUrl) {
       imgEl.src = thumbUrl;
+      badgeEl.textContent = '目前顯示快速縮圖';
+    } else {
+      imgEl.removeAttribute('src');
+      badgeEl.textContent = navigator.onLine ? '正在載入相片縮圖…' : '✈️ 離線中（此相片尚未快取）';
+      if (navigator.onLine && photo.thumbId) {
+        try {
+          const res = await apiPost('get_photo_batch', { fileIds: [photo.thumbId] });
+          if (res.ok && res.photos && res.photos[photo.thumbId]) {
+            const fetchedUrl = res.photos[photo.thumbId];
+            state.photoDataMap[photo.thumbId] = fetchedUrl;
+            applyPhotoToDom(photo.thumbId, fetchedUrl, true);
+            if (window.PhotoCache) {
+              window.PhotoCache.set(photo.thumbId, fetchedUrl);
+            }
+            const cur = state.lightboxItems[state.lightboxIndex];
+            if (cur && (cur.photo.thumbId || cur.photo.fullId) === photoIdSnap) {
+              imgEl.src = fetchedUrl;
+              badgeEl.textContent = '目前顯示快速縮圖';
+            }
+          }
+        } catch (err) {}
+      }
     }
-    badgeEl.textContent = '目前顯示快速縮圖';
+
     loadHdBtn.classList.remove('hidden');
     dlEl.classList.add('hidden');
   }
 
   async function loadCurrentLightboxFullPhoto() {
-    const entry = state.lightboxEntry;
-    if (!entry) return;
-    const photo = entry.photos[state.lightboxIndex];
-    if (!photo || !photo.fullId) return;
-
-    const entryIdSnap = entry.id;
+    const current = state.lightboxItems[state.lightboxIndex];
+    if (!current || !current.photo || !current.photo.fullId) return;
+    const photo = current.photo;
     const idxSnap = state.lightboxIndex;
+    const fullIdSnap = photo.fullId;
 
     showLoading('正在載入高清原圖…', '🔒 正從你的私人 Google Drive 安全讀取原圖');
     try {
@@ -2148,7 +2562,8 @@
         window.PhotoCache.set(photo.fullId, res.dataUrl);
       }
 
-      if (!state.lightboxEntry || state.lightboxEntry.id !== entryIdSnap || state.lightboxIndex !== idxSnap) {
+      const active = state.lightboxItems[state.lightboxIndex];
+      if (!active || state.lightboxIndex !== idxSnap || active.photo.fullId !== fullIdSnap) {
         return;
       }
 
@@ -2166,15 +2581,82 @@
     }
   }
 
-  function closeLightbox() {
-    state.lightboxEntry = null;
-    $('lightbox-img').style.transform = '';
-    $('lightbox-modal').classList.add('hidden');
+  function closeLightbox(viaSwipeDown) {
+    const modal = $('lightbox-modal');
+    const imgEl = $('lightbox-img');
+    if (viaSwipeDown && imgEl) {
+      imgEl.style.transition = 'transform 0.24s ease, opacity 0.22s ease';
+      imgEl.style.transform = 'translateY(140px) scale(0.84)';
+      imgEl.style.opacity = '0';
+    }
+    closeAnimatedModal('lightbox-modal', 240, function () {
+      state.lightboxItems = [];
+      if (modal) modal.style.backgroundColor = '';
+      if (imgEl) {
+        imgEl.style.transition = '';
+        imgEl.style.transform = '';
+        imgEl.style.opacity = '';
+        imgEl.classList.remove('lb-slide-right', 'lb-slide-left');
+      }
+    });
   }
 
   /* ==========================================================================
-   * Composer Modal (Offline-Safe Publish + Auto Outbox Fallback)
+   * Composer Modal (Symmetric Slide Sheet + Pull-Down Dismiss + Write-Ahead Outbox)
    * ======================================================================== */
+
+  function bindComposerDragDismiss() {
+    const dragZone = $('composer-drag-zone');
+    const sheet = $('composer-sheet');
+    const backdrop = $('composer-modal');
+    if (!dragZone || !sheet || !backdrop) return;
+
+    dragZone.addEventListener('touchstart', function (e) {
+      if (state.isSubmitting || e.touches.length !== 1) return;
+      if (e.target && e.target.closest && e.target.closest('button')) return;
+      state.composerDragStartY = e.touches[0].clientY;
+      state.composerDragDist = 0;
+      state.composerDragActive = true;
+      sheet.style.transition = 'none';
+      backdrop.style.transition = 'none';
+    }, { passive: true });
+
+    dragZone.addEventListener('touchmove', function (e) {
+      if (!state.composerDragActive || e.touches.length !== 1) return;
+      const dy = e.touches[0].clientY - state.composerDragStartY;
+      if (dy <= 0) {
+        state.composerDragDist = 0;
+        sheet.style.transform = 'translateY(0)';
+        backdrop.style.opacity = '1';
+        return;
+      }
+      state.composerDragDist = dy;
+      sheet.style.transform = 'translateY(' + Math.round(dy) + 'px)';
+      const opacity = Math.max(0.25, 1 - dy / 420);
+      backdrop.style.opacity = opacity.toFixed(2);
+    }, { passive: true });
+
+    function endDrag() {
+      if (!state.composerDragActive) return;
+      const dist = state.composerDragDist;
+      state.composerDragActive = false;
+      state.composerDragDist = 0;
+      sheet.style.transition = '';
+      backdrop.style.transition = '';
+
+      if (dist > 95) {
+        backdrop.style.opacity = '';
+        sheet.style.transform = '';
+        closeComposer();
+      } else {
+        sheet.style.transform = '';
+        backdrop.style.opacity = '';
+      }
+    }
+
+    dragZone.addEventListener('touchend', endDrag, { passive: true });
+    dragZone.addEventListener('touchcancel', endDrag, { passive: true });
+  }
 
   function openComposer(entryId) {
     state.editingId = entryId;
@@ -2200,15 +2682,29 @@
       restoreDraftFromStorage();
     }
 
+    const sheet = $('composer-sheet');
+    if (sheet) {
+      sheet.style.transition = '';
+      sheet.style.transform = '';
+    }
+    $('composer-modal').style.opacity = '';
+
     updateComposerOfflineHint();
     renderMoodPicker();
     renderComposerPreviews();
-    $('composer-modal').classList.remove('hidden');
+    openAnimatedModal('composer-modal');
   }
 
   function closeComposer() {
     if (state.isSubmitting) return;
-    $('composer-modal').classList.add('hidden');
+    closeAnimatedModal('composer-modal', 300, function () {
+      const sheet = $('composer-sheet');
+      if (sheet) {
+        sheet.style.transition = '';
+        sheet.style.transform = '';
+      }
+      $('composer-modal').style.opacity = '';
+    });
   }
 
   function saveDraftToStorage() {
@@ -2346,38 +2842,43 @@
     const totalNew = state.draftNewFiles.length;
     const uploadedPhotos = state.draftExistingPhotos.slice();
     const preparedPhotos = [];
+    let outboxRecord = null;
 
     showLoading(
       isEdit ? '正在儲存修改…' : '正在發佈回憶…',
-      totalNew > 0 ? '正在準備 ' + totalNew + ' 張相片…' : '正在寫入私人 Google Sheet…',
-      totalNew > 0 ? 8 : 50
+      totalNew > 0
+        ? '正在準備 ' + totalNew + ' 張相片…（請勿關閉 App）'
+        : '正在先於本機安全備份並寫入 Google Sheet…（請勿關閉 App）',
+      totalNew > 0 ? 8 : 45
     );
 
     try {
-      // 1. 先在本機壓縮／準備全部新相片，即使無訊號亦能完整存入離線佇列
+      // 1. 先在本機壓縮／準備全部新相片
       for (let p = 0; p < totalNew; p++) {
         showLoading(
           navigator.onLine ? (isEdit ? '正在儲存修改…' : '正在發佈回憶…') : '正在暫存離線回憶…',
-          '正在處理第 ' + (p + 1) + ' / ' + totalNew + ' 張相片…',
-          Math.round(((p + 0.5) / Math.max(1, totalNew)) * 30)
+          '正在處理第 ' + (p + 1) + ' / ' + totalNew + ' 張相片…（請勿關閉 App）',
+          Math.round(((p + 0.5) / Math.max(1, totalNew)) * 28)
         );
         const prepared = await window.ImageUtils.preparePhotoForUpload(state.draftNewFiles[p].file, qualityMode);
         preparedPhotos.push(prepared);
       }
 
-      // 2. 如果目前無訊號，直接安全暫存到本機離線佇列
+      // 2. Write-Ahead（先落盤、後上傳）：未開始上傳前先安全寫入 IndexedDB Outbox！
+      //    即使上傳中途意外殺 App 或冇電，下次開 App 都會接續進度自動續傳，零遺失。
+      outboxRecord = await enqueueOutboxItem({
+        editingId: editingIdSnap || null,
+        date: date,
+        location: location,
+        title: title,
+        content: content,
+        mood: state.draftMood,
+        tags: tags,
+        uploadedPhotos: uploadedPhotos.slice(),
+        remainingPhotos: preparedPhotos.slice()
+      });
+
       if (!navigator.onLine) {
-        await enqueueOutboxItem({
-          editingId: editingIdSnap || null,
-          date: date,
-          location: location,
-          title: title,
-          content: content,
-          mood: state.draftMood,
-          tags: tags,
-          uploadedPhotos: uploadedPhotos,
-          remainingPhotos: preparedPhotos
-        });
         if (!editingIdSnap) localStorage.removeItem(DRAFT_KEY);
         state.draftNewFiles.forEach(function (f) { URL.revokeObjectURL(f.previewUrl); });
         state.draftNewFiles = [];
@@ -2389,14 +2890,14 @@
         return;
       }
 
-      // 3. 逐張上傳相片（若中途斷線，保留已上傳與未上傳相片自動轉入離線佇列）
+      // 3. 逐張上傳相片，每成功 1 張即刻更新 Outbox 進度（中斷重開唔會重複上傳）
       while (preparedPhotos.length > 0) {
         const idxDone = totalNew - preparedPhotos.length;
         const prepared = preparedPhotos[0];
         const pctStart = 30 + Math.round(((idxDone + 0.3) / (totalNew + 1)) * 60);
         showLoading(
           isEdit ? '正在儲存修改…' : '正在發佈回憶…',
-          '正在私人上傳第 ' + (idxDone + 1) + ' / ' + totalNew + ' 張相片至 Google Drive…',
+          '正在私人上傳第 ' + (idxDone + 1) + ' / ' + totalNew + ' 張相片（請勿關閉 App；若意外中斷下次會自動續傳）',
           pctStart
         );
 
@@ -2414,6 +2915,13 @@
         uploadedPhotos.push(uploadRes.photo);
         preparedPhotos.shift();
 
+        // 即時 Checkpoint 更新 Outbox 進度
+        outboxRecord.uploadedPhotos = uploadedPhotos.slice();
+        outboxRecord.remainingPhotos = preparedPhotos.slice();
+        if (window.PhotoCache && window.PhotoCache.putOutboxItem) {
+          await window.PhotoCache.putOutboxItem(outboxRecord);
+        }
+
         state.photoDataMap[uploadRes.photo.thumbId] = prepared.thumbDataUrl;
         if (window.PhotoCache) {
           window.PhotoCache.set(uploadRes.photo.thumbId, prepared.thumbDataUrl);
@@ -2421,14 +2929,14 @@
 
         showLoading(
           isEdit ? '正在儲存修改…' : '正在發佈回憶…',
-          '已完成上傳第 ' + (idxDone + 1) + ' / ' + totalNew + ' 張相片',
+          '已完成上傳第 ' + (idxDone + 1) + ' / ' + totalNew + ' 張相片（請勿關閉 App）',
           30 + Math.round(((idxDone + 1) / (totalNew + 1)) * 60)
         );
       }
 
       showLoading(
         isEdit ? '正在儲存修改…' : '正在發佈回憶…',
-        '正在寫入私人 Google Sheet…',
+        '正在寫入私人 Google Sheet…（請勿關閉 App）',
         94
       );
 
@@ -2454,6 +2962,14 @@
         throw new Error(saveRes.message || '儲存紀錄失敗');
       }
 
+      // 雲端寫入成功，正式清除 Write-Ahead Outbox 紀錄
+      if (outboxRecord) {
+        if (window.PhotoCache && window.PhotoCache.deleteOutboxItem) {
+          await window.PhotoCache.deleteOutboxItem(outboxRecord.id);
+        }
+        state.outbox = state.outbox.filter(function (x) { return x.id !== outboxRecord.id; });
+      }
+
       if (editingIdSnap) {
         const idx = state.entries.findIndex(function (e) { return e.id === editingIdSnap; });
         if (idx !== -1) state.entries[idx] = saveRes.entry;
@@ -2473,30 +2989,27 @@
       renderAll();
       showToast(isEdit ? '已儲存修改 ✨' : '已發佈並同步至 Google Sheet 💕');
     } catch (err) {
-      // 弱訊號／中途斷線保護：自動轉入本機離線佇列，絕不遺失文字與相片！
-      if (isNetworkError(err)) {
-        try {
-          await enqueueOutboxItem({
-            editingId: editingIdSnap || null,
-            date: date,
-            location: location,
-            title: title,
-            content: content,
-            mood: state.draftMood,
-            tags: tags,
-            uploadedPhotos: uploadedPhotos,
-            remainingPhotos: preparedPhotos
-          });
-          if (!editingIdSnap) localStorage.removeItem(DRAFT_KEY);
-          state.draftNewFiles.forEach(function (f) { URL.revokeObjectURL(f.previewUrl); });
-          state.draftNewFiles = [];
-          state.isSubmitting = false;
-          hideLoading();
-          closeComposer();
-          setActiveTab('timeline');
-          showToast('📶 訊號中斷，已自動暫存於手機！有返訊號即時補發');
-          return;
-        } catch (queueErr) {}
+      // 弱訊號／中途斷線保護：outboxRecord 已包含最新上傳進度，保留於離線佇列即可！
+      if (isNetworkError(err) && outboxRecord) {
+        if (!editingIdSnap) localStorage.removeItem(DRAFT_KEY);
+        state.draftNewFiles.forEach(function (f) { URL.revokeObjectURL(f.previewUrl); });
+        state.draftNewFiles = [];
+        state.isSubmitting = false;
+        hideLoading();
+        closeComposer();
+        renderOutbox();
+        setActiveTab('timeline');
+        showToast('📶 訊號中斷，已保留進度於手機！有返訊號即時續傳');
+        return;
+      }
+
+      // 非網絡錯誤（例如後端驗證失敗）：清走暫存的 Write-Ahead Outbox，留在編輯視窗俾用戶修正
+      if (outboxRecord) {
+        if (window.PhotoCache && window.PhotoCache.deleteOutboxItem) {
+          await window.PhotoCache.deleteOutboxItem(outboxRecord.id);
+        }
+        state.outbox = state.outbox.filter(function (x) { return x.id !== outboxRecord.id; });
+        renderOutbox();
       }
 
       state.isSubmitting = false;
@@ -2507,7 +3020,7 @@
   }
 
   /* ==========================================================================
-   * In-Place Like Toggle (Zero-Flicker Heart Pop) & Soft-Delete
+   * In-Place Like Toggle (Heart Pop + Pending Actions Queue) & Soft-Delete
    * ======================================================================== */
 
   function updateLikeButtonDom(btnEl, entry, animatePop) {
@@ -2532,21 +3045,40 @@
     const myEmail = state.user.email.toLowerCase();
     const prev = (entry.likedBy || []).slice();
     const idx = prev.indexOf(myEmail);
-    entry.likedBy = idx === -1 ? prev.concat([myEmail]) : prev.filter(function (e) { return e !== myEmail; });
+    const desiredLiked = idx === -1;
+    entry.likedBy = desiredLiked ? prev.concat([myEmail]) : prev.filter(function (e) { return e !== myEmail; });
+
+    // 先落盤本機快照 + 寫入待同步佇列（即撳心心即閂 App 都唔會甩漏！）
     updateLikeButtonDom(targetBtn, entry, true);
+    saveSnapshotToCache();
+    const pendingAct = await upsertPendingAction({
+      type: 'toggle_like',
+      entryId: entryId,
+      desiredLiked: desiredLiked
+    });
+
+    if (!navigator.onLine) {
+      showToast('📦 已記低心心，有返訊號會自動同步');
+      return;
+    }
 
     try {
       const res = await apiPost('toggle_like', { id: entryId });
       if (res.ok && Array.isArray(res.likedBy)) {
+        await removePendingAction(function (a) { return a.id === pendingAct.id; });
         entry.likedBy = res.likedBy;
         updateLikeButtonDom(targetBtn, entry, false);
         saveSnapshotToCache();
       }
     } catch (err) {
-      entry.likedBy = prev;
-      updateLikeButtonDom(targetBtn, entry, false);
       if (isNetworkError(err)) {
-        showToast('目前無網絡連線，未能送出心心');
+        // 保留於本機待同步佇列，下次連線／開 App 自動冪等補傳
+        showToast('📦 訊號較弱，已記低心心稍後自動同步');
+      } else {
+        await removePendingAction(function (a) { return a.id === pendingAct.id; });
+        entry.likedBy = prev;
+        updateLikeButtonDom(targetBtn, entry, false);
+        saveSnapshotToCache();
       }
     }
   }
@@ -2555,7 +3087,7 @@
     if (!window.confirm('確定要將呢篇回憶移入垃圾桶嗎？（之後可於「垃圾桶」分頁還原或永久刪除）')) {
       return;
     }
-    showLoading('正在移入垃圾桶…', '更新 Google Sheet 狀態中');
+    showLoading('正在移入垃圾桶…', '更新 Google Sheet 狀態中（請勿關閉 App）');
     try {
       const res = await apiPost('delete_entry', { id: entryId });
       hideLoading();
@@ -2578,17 +3110,18 @@
   }
 
   /* ==========================================================================
-   * Utilities
+   * Utilities (Smooth Animated Toast)
    * ======================================================================== */
 
   let toastTimer = null;
   function showToast(msg) {
     const el = $('toast');
+    if (!el) return;
     el.textContent = msg;
-    el.classList.remove('hidden');
+    el.classList.add('is-open');
     clearTimeout(toastTimer);
     toastTimer = setTimeout(function () {
-      el.classList.add('hidden');
+      el.classList.remove('is-open');
     }, 3200);
   }
 
