@@ -8,11 +8,11 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="Log Book" />
   <title>Our Log Book</title>
-  <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png?v=2.2.2" />
-  <link rel="icon" type="image/svg+xml" href="./icon.svg?v=2.2.2" />
-  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png?v=2.2.2" />
-  <link rel="manifest" href="./manifest.json?v=2.2.2" />
-  <link rel="stylesheet" href="./styles.css?v=2.2.2" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png?v=3.0.0" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg?v=3.0.0" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png?v=3.0.0" />
+  <link rel="manifest" href="./manifest.json?v=3.0.0" />
+  <link rel="stylesheet" href="./styles.css?v=3.0.0" />
   <!-- Google Identity Services (Official Google Sign-In) -->
   <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
@@ -35,7 +35,7 @@
         <div id="login-status" class="login-status hidden"></div>
         <div id="setup-notice" class="setup-notice hidden">
           <strong>⚙️ 尚未填入設定檔</strong><br />
-          請先依照 <code>SETUP_GUIDE.md</code>，打開 <code>docs/config.js</code> 填入你的
+          請先打開 <code>docs/config.js</code> 填入你的
           <code>GAS_API_URL</code> 與 <code>GOOGLE_CLIENT_ID</code> 後重新整理。
         </div>
       </div>
@@ -43,7 +43,7 @@
   </section>
 
   <!-- =================================================================== -->
-  <!-- MAIN APP VIEW (Timeline / Gallery / Trash / Settings)               -->
+  <!-- MAIN APP VIEW (Native Mobile App Shell v3.0.0)                      -->
   <!-- =================================================================== -->
   <div id="app-view" class="app-container hidden">
     <!-- New Version Update Banner (Auto-detected from version.json) -->
@@ -57,6 +57,10 @@
       </div>
     </div>
 
+    <!-- Offline / Background Auto-Sync Network Banner -->
+    <div id="network-banner" class="network-banner hidden" role="status"></div>
+
+    <!-- Slim Single-Row Frosted Top Header -->
     <header class="app-header">
       <div class="header-top">
         <div class="brand-block">
@@ -75,42 +79,39 @@
         </div>
       </div>
 
-      <nav class="nav-tabs" aria-label="主導覽">
-        <button id="tab-timeline" class="nav-tab active" type="button">時間軸</button>
-        <button id="tab-gallery" class="nav-tab" type="button">相簿牆</button>
-        <button id="tab-trash" class="nav-tab" type="button">
-          <span>垃圾桶</span>
-          <span id="trash-badge" class="nav-badge hidden">0</span>
-        </button>
-        <button id="tab-settings" class="nav-tab" type="button">設定</button>
-      </nav>
-
       <div id="search-drawer" class="search-drawer hidden">
         <input id="search-input" class="field-input" type="search" placeholder="搜尋標題、內容、地點或 #標籤…" />
         <div id="tag-chip-strip" class="chip-strip"></div>
       </div>
     </header>
 
+    <!-- Pull-to-Refresh Native Indicator -->
+    <div id="ptr-indicator" class="ptr-indicator">
+      <span id="ptr-text">↓ 下拉重新同步</span>
+    </div>
+
     <!-- Panel 1: Timeline -->
-    <main id="panel-timeline" class="main-content">
+    <main id="panel-timeline" class="main-content panel-view">
       <div class="filter-bar">
         <div id="author-filter-pills" class="author-pills"></div>
         <span id="entry-count-label" class="count-label"></span>
       </div>
+      <!-- Offline Pending Outbox Entries -->
+      <div id="outbox-list" class="outbox-list hidden"></div>
       <div id="timeline-list" class="timeline-list"></div>
     </main>
 
     <!-- Panel 2: Gallery -->
-    <main id="panel-gallery" class="main-content hidden">
+    <main id="panel-gallery" class="main-content panel-view hidden">
       <div class="filter-bar">
-        <span class="count-label">點擊相片放大（可自選載入高清原圖）</span>
+        <span class="count-label">點擊相片放大（支援左右掃換相）</span>
         <span id="gallery-count-label" class="count-label"></span>
       </div>
       <div id="gallery-container"></div>
     </main>
 
     <!-- Panel 3: Trash -->
-    <main id="panel-trash" class="main-content hidden">
+    <main id="panel-trash" class="main-content panel-view hidden">
       <div class="filter-bar">
         <span id="trash-count-label" class="count-label"></span>
         <button id="empty-trash-btn" class="btn-sm btn-danger-outline hidden" type="button">🗑 清空垃圾桶</button>
@@ -122,7 +123,7 @@
     </main>
 
     <!-- Panel 4: Settings -->
-    <main id="panel-settings" class="main-content hidden">
+    <main id="panel-settings" class="main-content panel-view hidden">
       <div class="settings-stack">
         <!-- Card 1: Google Sheet Config -->
         <section class="settings-card">
@@ -208,7 +209,19 @@
           </div>
         </section>
 
-        <!-- Card 3: Local Photo Cache -->
+        <!-- Card 3: Offline Outbox Queue -->
+        <section class="settings-card">
+          <div class="settings-card-head">
+            <div class="settings-version-head">
+              <h2 class="settings-card-title">📦 離線待發送佇列</h2>
+              <span id="settings-outbox-pill" class="version-pill">0 篇待傳</span>
+            </div>
+            <p id="settings-outbox-desc" class="settings-card-desc">無訊號時發佈嘅回憶（連同相片）會自動暫存喺本機，有返訊號即時自動補發上雲端。</p>
+          </div>
+          <button id="flush-outbox-btn" class="btn-lg btn-secondary hidden" type="button">立即補發待發送回憶</button>
+        </section>
+
+        <!-- Card 4: Local Photo Cache -->
         <section class="settings-card">
           <div class="settings-card-head">
             <h2 class="settings-card-title">🧹 本機相片快取</h2>
@@ -217,12 +230,12 @@
           <button id="clear-cache-btn" class="btn-lg btn-secondary" type="button">清除本機相片快取</button>
         </section>
 
-        <!-- Card 3: Website Version & Update Checker -->
+        <!-- Card 5: Website Version & Update Checker -->
         <section class="settings-card">
           <div class="settings-card-head">
             <div class="settings-version-head">
               <h2 class="settings-card-title">🔄 網站版本與更新</h2>
-              <span id="settings-version-pill" class="version-pill">v2.2.2</span>
+              <span id="settings-version-pill" class="version-pill">v3.0.0</span>
             </div>
             <p id="settings-version-status" class="settings-card-desc">點擊下方按鈕可手動檢查網站是否有新版本。</p>
           </div>
@@ -232,7 +245,7 @@
           </div>
         </section>
 
-        <!-- Card 4: Account & Logout -->
+        <!-- Card 6: Account & Logout -->
         <section class="settings-card">
           <div class="settings-card-head">
             <h2 class="settings-card-title">🔒 帳號與私隱</h2>
@@ -243,18 +256,43 @@
       </div>
     </main>
 
-    <!-- Floating New Entry Button -->
-    <button id="fab-new-entry" class="fab" type="button">
-      <span class="fab-plus">＋</span>
-      <span>記錄新回憶</span>
-    </button>
+    <!-- Native iOS Frosted 5-Slot Bottom Tab Bar -->
+    <nav class="bottom-tabbar" aria-label="主導覽">
+      <button id="tab-timeline" class="btab active" type="button">
+        <svg class="btab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+        <span class="btab-label">時間軸</span>
+      </button>
+
+      <button id="tab-gallery" class="btab" type="button">
+        <svg class="btab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>
+        <span class="btab-label">相簿</span>
+      </button>
+
+      <div class="btab-center-slot">
+        <button id="fab-new-entry" class="btab-add-btn" type="button" aria-label="記錄新回憶">＋</button>
+      </div>
+
+      <button id="tab-trash" class="btab" type="button">
+        <span class="btab-icon-wrap">
+          <svg class="btab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+          <span id="trash-badge" class="btab-badge hidden">0</span>
+        </span>
+        <span class="btab-label">垃圾桶</span>
+      </button>
+
+      <button id="tab-settings" class="btab" type="button">
+        <svg class="btab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
+        <span class="btab-label">設定</span>
+      </button>
+    </nav>
   </div>
 
   <!-- =================================================================== -->
-  <!-- COMPOSER MODAL (Create / Edit Entry)                                -->
+  <!-- COMPOSER MODAL (Native Slide-up Bottom Sheet)                       -->
   <!-- =================================================================== -->
   <div id="composer-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="composer-sheet">
+      <div class="sheet-handle"></div>
       <div class="composer-header">
         <button id="composer-cancel-btn" class="btn-sm btn-ghost" type="button">取消</button>
         <div id="composer-heading" class="composer-title">新增生活紀錄</div>
@@ -262,6 +300,10 @@
       </div>
 
       <div class="composer-body">
+        <div id="composer-offline-hint" class="offline-hint hidden">
+          ✈️ 目前無訊號：按「發佈」會先將文字與相片安全暫存於手機，有返訊號即時自動補發！
+        </div>
+
         <!-- Photo Picker -->
         <div class="field-group">
           <div class="field-label">
@@ -282,7 +324,7 @@
           </div>
         </div>
 
-        <!-- Date & Location (Cleanly stacked on mobile, 2-col on wider screens) -->
+        <!-- Date & Location -->
         <div class="form-row-responsive">
           <div class="field-group">
             <label class="field-label" for="composer-date">日期</label>
@@ -329,7 +371,7 @@
   </div>
 
   <!-- =================================================================== -->
-  <!-- LIGHTBOX FULL-SCREEN VIEWER (Thumb first + Manual HD Original btn)  -->
+  <!-- SWIPEABLE LIGHTBOX FULL-SCREEN VIEWER                               -->
   <!-- =================================================================== -->
   <div id="lightbox-modal" class="lightbox hidden" role="dialog" aria-modal="true">
     <div class="lightbox-top">
@@ -337,9 +379,10 @@
       <button id="lightbox-close-btn" class="btn-sm btn-lightbox" type="button">✕ 關閉</button>
     </div>
 
-    <div class="lightbox-stage">
+    <div id="lightbox-stage" class="lightbox-stage">
       <img id="lightbox-img" alt="相片大圖" />
       <div id="lightbox-hd-badge" class="lightbox-hd-badge"></div>
+      <div id="lightbox-swipe-hint" class="lightbox-swipe-hint">左右掃換相 · 向下掃關閉</div>
     </div>
 
     <div class="lightbox-bottom">
@@ -353,7 +396,7 @@
   </div>
 
   <!-- =================================================================== -->
-  <!-- FIRST-VISIT PUSH NOTIFICATION WELCOME PROMPT (v2.2.2)               -->
+  <!-- FIRST-VISIT PUSH NOTIFICATION WELCOME PROMPT                        -->
   <!-- =================================================================== -->
   <div id="push-prompt-modal" class="loading-overlay hidden" role="dialog" aria-modal="true">
     <div class="prompt-popup">
@@ -387,9 +430,9 @@
   <div id="toast" class="toast hidden"></div>
 
   <!-- Scripts -->
-  <script src="./config.js?v=2.2.2"></script>
-  <script src="./cache.js?v=2.2.2"></script>
-  <script src="./image-utils.js?v=2.2.2"></script>
-  <script src="./app.js?v=2.2.2"></script>
+  <script src="./config.js?v=3.0.0"></script>
+  <script src="./cache.js?v=3.0.0"></script>
+  <script src="./image-utils.js?v=3.0.0"></script>
+  <script src="./app.js?v=3.0.0"></script>
 </body>
 </html>

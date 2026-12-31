@@ -1,12 +1,13 @@
 /**
  * ============================================================================
- * Couple Log Book v2 — 主應用程式邏輯 (GitHub Pages + 優化版模式二)
+ * Couple Log Book v3.0.0 — 主應用程式邏輯 (原生手機體驗 + 離線自動補發佇列)
  * ============================================================================
  */
 (function () {
-  const APP_VERSION = '2.2.2';
+  const APP_VERSION = '3.0.0';
   const SESSION_KEY = 'couple_logbook_session_v1';
   const DRAFT_KEY = 'couple_logbook_draft_v1';
+  const SNAPSHOT_KV_KEY = 'snapshot_v1';
   const PUSH_PROMPT_DISMISSED_KEY = 'couple_logbook_push_prompt_dismissed_v1';
   const MOODS = ['🥰', '✨', '😋', '☕', '🌿', '🎉', '😴', '🥹'];
   const PRESET_COLORS = ['#E57C98', '#9E88DC', '#F09A7B', '#6DB3A8', '#74A9DF', '#D99B52'];
@@ -21,12 +22,26 @@
     meta: { coupleTitle: cfg.FALLBACK_TITLE || 'Our Log Book', anniversaryDate: '', pushEnabled: false, vapidPublicKey: '', users: [] },
     entries: [],
     trash: [],
+    outbox: [],
     activeTab: 'timeline',
     authorFilter: 'all',
     tagFilter: 'all',
     searchQuery: '',
     photoDataMap: {},
     inFlightIds: new Set(),
+    // Smoothness & Lazy Loading (v3.0.0)
+    isSyncing: false,
+    isFlushingOutbox: false,
+    thumbObserver: null,
+    thumbQueue: new Set(),
+    thumbFlushTimer: null,
+    // Pull-to-Refresh & Lightbox Gestures (v3.0.0)
+    ptrStartY: 0,
+    ptrPullDist: 0,
+    ptrActive: false,
+    lbTouchStartX: 0,
+    lbTouchStartY: 0,
+    lbTouchActive: false,
     // Scroll lock & update checker
     isScrollLocked: false,
     scrollLockY: 0,
@@ -63,9 +78,12 @@
     $('settings-version-pill').textContent = 'v' + APP_VERSION;
     preventPinchZoom();
     bindEvents();
+    bindPullToRefresh();
+    bindLightboxGestures();
     renderMoodPicker();
     renderPresetColors();
     registerServiceWorker();
+    updateNetworkBanner();
 
     // 啟動時自動無快取偵測網站有冇新版本
     checkForWebUpdate(false);
@@ -106,7 +124,7 @@
   }
 
   function bindEvents() {
-    // Tabs
+    // Bottom Tab Bar
     $('tab-timeline').addEventListener('click', function () { setActiveTab('timeline'); });
     $('tab-gallery').addEventListener('click', function () { setActiveTab('gallery'); });
     $('tab-trash').addEventListener('click', function () { setActiveTab('trash'); });
@@ -119,12 +137,18 @@
       if (state.activeTab !== 'timeline') setActiveTab('timeline');
       renderTimeline();
     });
-    $('refresh-btn').addEventListener('click', function () { fetchBootstrap(true); });
+    $('refresh-btn').addEventListener('click', function () {
+      if (state.outbox.length > 0 && navigator.onLine) {
+        flushOutbox(false);
+      }
+      fetchBootstrap(true);
+    });
     $('fab-new-entry').addEventListener('click', function () { openComposer(null); });
 
     // Trash & Settings actions
     $('empty-trash-btn').addEventListener('click', confirmEmptyTrash);
     $('settings-save-btn').addEventListener('click', saveSettingsConfig);
+    $('flush-outbox-btn').addEventListener('click', function () { flushOutbox(true); });
     $('clear-cache-btn').addEventListener('click', clearLocalPhotoCache);
     $('push-toggle-btn').addEventListener('click', togglePushSubscription);
     $('push-test-btn').addEventListener('click', sendTestPushNotification);
@@ -142,10 +166,32 @@
     });
     $('logout-btn').addEventListener('click', logout);
 
-    // 由背景切回前景時自動檢查有冇新版本（每 5 分鐘最多一次）
+    // 網絡狀態即時監聽（有返訊號自動補發離線佇列 + 靜默同步）
+    window.addEventListener('offline', function () {
+      updateNetworkBanner();
+      updateComposerOfflineHint();
+    });
+    window.addEventListener('online', function () {
+      updateNetworkBanner();
+      updateComposerOfflineHint();
+      if (state.sessionToken) {
+        if (state.outbox.length > 0) {
+          flushOutbox(false);
+        }
+        fetchBootstrap(false);
+      }
+    });
+
+    // 由背景切回前景時自動補發離線佇列 + 檢查網站更新（每 5 分鐘最多一次）
     document.addEventListener('visibilitychange', function () {
-      if (document.visibilityState === 'visible' && Date.now() - state.lastUpdateCheckAt > 5 * 60 * 1000) {
-        checkForWebUpdate(false);
+      if (document.visibilityState === 'visible') {
+        updateNetworkBanner();
+        if (state.sessionToken && navigator.onLine && state.outbox.length > 0) {
+          flushOutbox(false);
+        }
+        if (Date.now() - state.lastUpdateCheckAt > 5 * 60 * 1000) {
+          checkForWebUpdate(false);
+        }
       }
     });
 
@@ -359,6 +405,7 @@
       persistSession();
       hideLoginStatus();
       enterApp();
+      await loadOutboxFromCache();
       await fetchBootstrap(false);
     } catch (err) {
       showLoginStatus('error', '連線後端失敗：' + err.message);
@@ -374,7 +421,32 @@
       state.user = saved.user || null;
       state.meta = saved.meta || state.meta;
       enterApp();
-      await fetchBootstrap(false);
+
+      // v3.0.0：0 秒秒開 — 先從本機 IndexedDB 秒讀上次快照與離線待發送佇列
+      if (window.PhotoCache && window.PhotoCache.getKv) {
+        const snapshot = await window.PhotoCache.getKv(SNAPSHOT_KV_KEY);
+        if (snapshot && Array.isArray(snapshot.entries)) {
+          state.entries = snapshot.entries;
+          state.trash = Array.isArray(snapshot.trash) ? snapshot.trash : [];
+          if (snapshot.meta) {
+            state.meta = Object.assign({}, state.meta, snapshot.meta);
+          }
+          renderHeader();
+          renderAll();
+        }
+      }
+      await loadOutboxFromCache();
+      renderOutbox();
+
+      // 有訊號時在背景靜默補發離線回憶 + 同步最新雲端資料
+      if (navigator.onLine) {
+        if (state.outbox.length > 0) {
+          flushOutbox(false);
+        }
+        fetchBootstrap(false);
+      } else {
+        updateNetworkBanner();
+      }
     } catch (err) {
       localStorage.removeItem(SESSION_KEY);
     }
@@ -388,20 +460,36 @@
     }));
   }
 
+  function saveSnapshotToCache() {
+    if (!window.PhotoCache || !window.PhotoCache.setKv) return;
+    try {
+      window.PhotoCache.setKv(SNAPSHOT_KV_KEY, {
+        entries: state.entries,
+        trash: state.trash,
+        meta: state.meta
+      });
+    } catch (e) {}
+  }
+
   async function logout() {
     localStorage.removeItem(SESSION_KEY);
     state.sessionToken = null;
     state.user = null;
     state.entries = [];
     state.trash = [];
+    state.outbox = [];
     state.photoDataMap = {};
     state.inFlightIds.clear();
+    if (state.thumbObserver) {
+      state.thumbObserver.disconnect();
+    }
     if (window.PhotoCache) {
       await window.PhotoCache.clearAll();
     }
     if (window.google && window.google.accounts && window.google.accounts.id) {
       window.google.accounts.id.disableAutoSelect();
     }
+    renderOutbox();
     $('app-view').classList.add('hidden');
     $('login-view').classList.remove('hidden');
     showLoginStatus('info', '已安全登出，並清空本機私密相片快取。');
@@ -411,6 +499,7 @@
     $('login-view').classList.add('hidden');
     $('app-view').classList.remove('hidden');
     renderHeader();
+    updateNetworkBanner();
   }
 
   function showLoginStatus(type, text) {
@@ -422,6 +511,271 @@
 
   function hideLoginStatus() {
     $('login-status').classList.add('hidden');
+  }
+
+  /* ==========================================================================
+   * Network Status, Offline Outbox Queue & Auto-Sync (v3.0.0)
+   * ======================================================================== */
+
+  function isNetworkError(err) {
+    if (!navigator.onLine) return true;
+    const msg = String((err && err.message) || err || '');
+    return /failed to fetch|load failed|networkerror|network request failed|abort|timeout/i.test(msg);
+  }
+
+  function updateNetworkBanner() {
+    const banner = $('network-banner');
+    if (!banner) return;
+
+    if (state.isFlushingOutbox) {
+      banner.className = 'network-banner syncing';
+      banner.textContent = '⏳ 訊號已恢復，正在自動補發離線回憶…';
+      return;
+    }
+
+    if (!navigator.onLine) {
+      banner.className = 'network-banner offline';
+      banner.textContent = state.outbox.length > 0
+        ? '✈️ 目前離線模式（' + state.outbox.length + ' 篇回憶等待訊號自動補發）'
+        : '✈️ 目前無訊號：仍可瀏覽已快取回憶，亦可先寫低新回憶稍後自動補發';
+      return;
+    }
+
+    if (state.outbox.length > 0) {
+      banner.className = 'network-banner syncing';
+      banner.textContent = '📦 有 ' + state.outbox.length + ' 篇離線回憶等待補發，點「立即重試」或下拉可即刻傳送';
+      return;
+    }
+
+    banner.className = 'network-banner hidden';
+    banner.textContent = '';
+  }
+
+  function updateComposerOfflineHint() {
+    const hint = $('composer-offline-hint');
+    if (!hint) return;
+    hint.classList.toggle('hidden', navigator.onLine);
+  }
+
+  async function loadOutboxFromCache() {
+    if (!window.PhotoCache || !window.PhotoCache.getOutbox) {
+      state.outbox = [];
+      return;
+    }
+    state.outbox = await window.PhotoCache.getOutbox();
+  }
+
+  async function enqueueOutboxItem(item) {
+    const record = Object.assign({
+      id: 'outbox_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8),
+      createdAt: Date.now()
+    }, item);
+
+    if (window.PhotoCache && window.PhotoCache.putOutboxItem) {
+      await window.PhotoCache.putOutboxItem(record);
+    }
+    const existingIdx = state.outbox.findIndex(function (x) { return x.id === record.id; });
+    if (existingIdx !== -1) {
+      state.outbox[existingIdx] = record;
+    } else {
+      state.outbox.unshift(record);
+    }
+    renderOutbox();
+    return record;
+  }
+
+  function renderOutbox() {
+    const listEl = $('outbox-list');
+    const pillEl = $('settings-outbox-pill');
+    const descEl = $('settings-outbox-desc');
+    const flushBtn = $('flush-outbox-btn');
+    const count = state.outbox.length;
+
+    if (pillEl) {
+      pillEl.textContent = count + ' 篇待傳';
+    }
+    if (descEl) {
+      descEl.textContent = count > 0
+        ? '目前有 ' + count + ' 篇回憶安全暫存於手機本機，有返訊號就會自動補發上 Google Sheet 與 Google Drive。'
+        : '無訊號時發佈嘅回憶（連同相片）會自動暫存喺本機，有返訊號即時自動補發上雲端。';
+    }
+    if (flushBtn) {
+      flushBtn.classList.toggle('hidden', count === 0);
+      flushBtn.disabled = state.isFlushingOutbox || !navigator.onLine;
+      flushBtn.textContent = state.isFlushingOutbox ? '⏳ 正在補發中…' : ('立即補發 ' + count + ' 篇待發送回憶');
+    }
+
+    if (listEl) {
+      if (count === 0) {
+        listEl.classList.add('hidden');
+        listEl.innerHTML = '';
+      } else {
+        listEl.classList.remove('hidden');
+        listEl.innerHTML = state.outbox.map(function (item) {
+          const thumbs = [];
+          (item.uploadedPhotos || []).forEach(function (p) {
+            const src = state.photoDataMap[p.thumbId];
+            if (src) thumbs.push(src);
+          });
+          (item.remainingPhotos || []).forEach(function (p) {
+            if (p.thumbDataUrl) thumbs.push(p.thumbDataUrl);
+          });
+          const photoCount = (item.uploadedPhotos || []).length + (item.remainingPhotos || []).length;
+          const badgeText = state.isFlushingOutbox
+            ? '↻ 正在補發上雲端…'
+            : (navigator.onLine ? '⏳ 等待重試補發' : '⏳ 等待訊號自動發佈');
+
+          return (
+            '<article class="outbox-card">' +
+              '<div class="entry-meta" style="margin-bottom:0">' +
+                '<span class="outbox-badge">' + badgeText + '</span>' +
+                '<span class="entry-date">' + escapeHtml((item.date || '').replace(/-/g, ' / ')) +
+                  (photoCount > 0 ? ' · 📷 ' + photoCount + ' 張' : '') + '</span>' +
+              '</div>' +
+              (item.title ? '<h3 class="trash-card-title">' + escapeHtml(item.title) + '</h3>' : '') +
+              (item.content ? '<p class="trash-card-excerpt">' + escapeHtml(item.content) + '</p>' : '') +
+              (thumbs.length > 0
+                ? '<div class="outbox-thumbs">' + thumbs.slice(0, 5).map(function (src) {
+                    return '<img src="' + src + '" alt="暫存相片" />';
+                  }).join('') + '</div>'
+                : '') +
+              '<div class="outbox-actions">' +
+                '<button type="button" class="btn-sm btn-primary" data-outbox-retry="' + escapeAttr(item.id) + '"' + (state.isFlushingOutbox ? ' disabled' : '') + '>立即重試</button>' +
+                '<button type="button" class="btn-sm btn-ghost" data-outbox-delete="' + escapeAttr(item.id) + '"' + (state.isFlushingOutbox ? ' disabled' : '') + '>刪除草稿</button>' +
+              '</div>' +
+            '</article>'
+          );
+        }).join('');
+
+        listEl.querySelectorAll('[data-outbox-retry]').forEach(function (btn) {
+          btn.addEventListener('click', function () { flushOutbox(true); });
+        });
+        listEl.querySelectorAll('[data-outbox-delete]').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            deleteOutboxEntry(btn.getAttribute('data-outbox-delete'));
+          });
+        });
+      }
+    }
+
+    updateNetworkBanner();
+  }
+
+  async function deleteOutboxEntry(outboxId) {
+    if (!window.confirm('確定要刪除這篇尚未發送的離線回憶嗎？（刪除後無法復原）')) return;
+    if (window.PhotoCache && window.PhotoCache.deleteOutboxItem) {
+      await window.PhotoCache.deleteOutboxItem(outboxId);
+    }
+    state.outbox = state.outbox.filter(function (x) { return x.id !== outboxId; });
+    renderOutbox();
+    showToast('已刪除離線草稿');
+  }
+
+  async function flushOutbox(isManual) {
+    if (state.isFlushingOutbox || !state.sessionToken) return;
+    if (state.outbox.length === 0) {
+      if (isManual) showToast('目前沒有待發送的離線回憶');
+      return;
+    }
+    if (!navigator.onLine) {
+      if (isManual) showToast('目前仍未連線，有返訊號會自動補發 ✈️');
+      return;
+    }
+
+    state.isFlushingOutbox = true;
+    renderOutbox();
+
+    let sentCount = 0;
+    const queue = state.outbox.slice().reverse(); // 先入先出順序補發
+
+    try {
+      for (let q = 0; q < queue.length; q++) {
+        const item = queue[q];
+        const uploadedPhotos = (item.uploadedPhotos || []).slice();
+        const remaining = (item.remainingPhotos || []).slice();
+
+        // 逐張補傳未完成上傳嘅相片，每完成一張即保存進度避免斷線重複上傳
+        while (remaining.length > 0) {
+          const prepared = remaining[0];
+          const uploadRes = await apiPost('upload_photo', {
+            fileName: prepared.fileName,
+            mimeType: prepared.mimeType,
+            fullBase64: prepared.fullDataUrl,
+            thumbBase64: prepared.thumbDataUrl
+          });
+          if (!uploadRes.ok || !uploadRes.photo) {
+            throw new Error(uploadRes.message || '相片補傳失敗');
+          }
+          uploadedPhotos.push(uploadRes.photo);
+          state.photoDataMap[uploadRes.photo.thumbId] = prepared.thumbDataUrl;
+          if (window.PhotoCache) {
+            window.PhotoCache.set(uploadRes.photo.thumbId, prepared.thumbDataUrl);
+          }
+          remaining.shift();
+          item.uploadedPhotos = uploadedPhotos;
+          item.remainingPhotos = remaining;
+          if (window.PhotoCache && window.PhotoCache.putOutboxItem) {
+            await window.PhotoCache.putOutboxItem(item);
+          }
+        }
+
+        const payload = {
+          date: item.date,
+          location: item.location || '',
+          title: item.title || '',
+          content: item.content || '',
+          mood: item.mood || '🥰',
+          tags: item.tags || [],
+          photos: uploadedPhotos
+        };
+
+        let saveRes;
+        if (item.editingId) {
+          payload.id = item.editingId;
+          saveRes = await apiPost('update_entry', payload);
+        } else {
+          saveRes = await apiPost('create_entry', payload);
+        }
+
+        if (!saveRes.ok || !saveRes.entry) {
+          throw new Error(saveRes.message || '補發紀錄失敗');
+        }
+
+        if (window.PhotoCache && window.PhotoCache.deleteOutboxItem) {
+          await window.PhotoCache.deleteOutboxItem(item.id);
+        }
+        state.outbox = state.outbox.filter(function (x) { return x.id !== item.id; });
+
+        if (item.editingId) {
+          const idx = state.entries.findIndex(function (e) { return e.id === item.editingId; });
+          if (idx !== -1) state.entries[idx] = saveRes.entry;
+        } else {
+          state.entries.unshift(saveRes.entry);
+        }
+        sortEntriesDesc();
+        saveSnapshotToCache();
+        sentCount++;
+      }
+
+      if (sentCount > 0) {
+        renderAll();
+        showToast('✨ 已自動補發 ' + sentCount + ' 篇離線回憶上雲端！');
+      }
+    } catch (err) {
+      if (isManual) {
+        showToast(isNetworkError(err) ? '訊號仍不穩定，已保留喺佇列稍後重試' : ('補發失敗：' + err.message));
+      }
+    } finally {
+      state.isFlushingOutbox = false;
+      renderOutbox();
+    }
+  }
+
+  function sortEntriesDesc() {
+    state.entries.sort(function (a, b) {
+      if (a.date !== b.date) return b.date.localeCompare(a.date);
+      return (b.createdAt || '').localeCompare(a.createdAt || '');
+    });
   }
 
   /* ==========================================================================
@@ -459,6 +813,17 @@
   }
 
   async function fetchBootstrap(showToastMsg) {
+    if (state.isSyncing) return;
+    if (!navigator.onLine) {
+      updateNetworkBanner();
+      if (showToastMsg) showToast('目前無網絡連線，顯示本機快取回憶 ✈️');
+      return;
+    }
+
+    state.isSyncing = true;
+    const refreshBtn = $('refresh-btn');
+    if (refreshBtn) refreshBtn.classList.add('spinning');
+
     if (showToastMsg) {
       showToast('正在同步最新回憶…');
     } else if (state.entries.length === 0) {
@@ -479,19 +844,104 @@
       state.entries = res.entries || [];
       state.trash = Array.isArray(res.trash) ? res.trash : [];
       persistSession();
+      saveSnapshotToCache();
       renderHeader();
       renderAll();
       maybeShowPushWelcomePrompt();
       if (showToastMsg) showToast('已同步最新內容 ✨');
     } catch (err) {
       if (state.sessionToken) {
-        showToast('同步失敗：' + err.message);
+        if (isNetworkError(err) && state.entries.length > 0 && !showToastMsg) {
+          updateNetworkBanner();
+        } else {
+          showToast('同步失敗：' + err.message);
+        }
       }
+    } finally {
+      state.isSyncing = false;
+      if (refreshBtn) refreshBtn.classList.remove('spinning');
     }
   }
 
   /* ==========================================================================
-   * Header & 4-Tab Navigation
+   * Pull-to-Refresh Gesture (Timeline)
+   * ======================================================================== */
+
+  function bindPullToRefresh() {
+    const panel = $('panel-timeline');
+    const indicator = $('ptr-indicator');
+    const textEl = $('ptr-text');
+    if (!panel || !indicator || !textEl) return;
+
+    function isAnyModalOpen() {
+      return (
+        state.isScrollLocked ||
+        !$('composer-modal').classList.contains('hidden') ||
+        !$('lightbox-modal').classList.contains('hidden') ||
+        !$('push-prompt-modal').classList.contains('hidden') ||
+        !$('loading-overlay').classList.contains('hidden')
+      );
+    }
+
+    panel.addEventListener('touchstart', function (e) {
+      if (state.activeTab !== 'timeline' || isAnyModalOpen() || state.isSyncing) return;
+      if (e.touches.length !== 1 || (window.scrollY || window.pageYOffset || 0) > 2) return;
+      state.ptrStartY = e.touches[0].clientY;
+      state.ptrPullDist = 0;
+      state.ptrActive = true;
+    }, { passive: true });
+
+    panel.addEventListener('touchmove', function (e) {
+      if (!state.ptrActive || e.touches.length !== 1) return;
+      const dy = e.touches[0].clientY - state.ptrStartY;
+      if (dy <= 0) {
+        state.ptrPullDist = 0;
+        indicator.style.height = '0px';
+        return;
+      }
+      if ((window.scrollY || window.pageYOffset || 0) > 2) {
+        state.ptrActive = false;
+        indicator.classList.remove('pulling');
+        indicator.style.height = '0px';
+        return;
+      }
+      const dist = Math.min(64, Math.round(dy * 0.45));
+      state.ptrPullDist = dist;
+      indicator.classList.add('pulling');
+      indicator.style.height = dist + 'px';
+      textEl.textContent = dist >= 48 ? '↑ 放開即時重新同步' : '↓ 下拉重新同步';
+    }, { passive: true });
+
+    async function finishPull() {
+      if (!state.ptrActive) return;
+      const pulled = state.ptrPullDist;
+      state.ptrActive = false;
+      state.ptrPullDist = 0;
+      indicator.classList.remove('pulling');
+
+      if (pulled >= 48) {
+        indicator.style.height = '42px';
+        textEl.textContent = '↻ 正在同步最新回憶…';
+        try {
+          if (state.outbox.length > 0 && navigator.onLine) {
+            flushOutbox(false);
+          }
+          await fetchBootstrap(false);
+        } finally {
+          indicator.style.height = '0px';
+          textEl.textContent = '↓ 下拉重新同步';
+        }
+      } else {
+        indicator.style.height = '0px';
+      }
+    }
+
+    panel.addEventListener('touchend', finishPull, { passive: true });
+    panel.addEventListener('touchcancel', finishPull, { passive: true });
+  }
+
+  /* ==========================================================================
+   * Header & Bottom Tab Bar Navigation
    * ======================================================================== */
 
   function renderHeader() {
@@ -542,6 +992,7 @@
   }
 
   function setActiveTab(tab) {
+    const changed = state.activeTab !== tab;
     state.activeTab = tab;
     const tabs = ['timeline', 'gallery', 'trash', 'settings'];
     tabs.forEach(function (t) {
@@ -549,9 +1000,9 @@
       $('panel-' + t).classList.toggle('hidden', t !== tab);
     });
 
-    // 只在時間軸與相簿牆顯示右下角新增按鈕，避免遮擋設定與垃圾桶按鈕
-    const showFab = tab === 'timeline' || tab === 'gallery';
-    $('fab-new-entry').classList.toggle('hidden', !showFab);
+    if (changed) {
+      window.scrollTo(0, 0);
+    }
 
     if (tab === 'timeline' || tab === 'gallery') {
       loadVisibleThumbnails();
@@ -560,6 +1011,7 @@
     } else if (tab === 'settings') {
       populateSettingsForm();
       renderNextMilestoneBanner();
+      renderOutbox();
       refreshPushUi();
       refreshCacheStats();
     }
@@ -582,6 +1034,7 @@
 
   function renderAll() {
     renderTrashBadge();
+    renderOutbox();
     renderAuthorFilterPills();
     renderTagChips();
     renderTimeline();
@@ -669,7 +1122,7 @@
       list.innerHTML =
         '<div class="empty-state">' +
           '<div class="empty-icon">🌸</div>' +
-          '<div>' + (state.entries.length === 0 ? '仲未有生活紀錄，按右下角「＋ 記錄新回憶」寫低第一篇啦！' : '搵唔到符合條件嘅回憶，試下清除搜尋或標籤篩選。') + '</div>' +
+          '<div>' + (state.entries.length === 0 ? '仲未有生活紀錄，按底部中間「＋」寫低第一篇啦！' : '搵唔到符合條件嘅回憶，試下清除搜尋或標籤篩選。') + '</div>' +
         '</div>';
       return;
     }
@@ -720,7 +1173,7 @@
       });
     });
     list.querySelectorAll('[data-action="like"]').forEach(function (btn) {
-      btn.addEventListener('click', function () { toggleLike(btn.getAttribute('data-id')); });
+      btn.addEventListener('click', function () { toggleLike(btn.getAttribute('data-id'), btn); });
     });
     list.querySelectorAll('[data-action="edit"]').forEach(function (btn) {
       btn.addEventListener('click', function () { openComposer(btn.getAttribute('data-id')); });
@@ -892,11 +1345,9 @@
       state.trash = state.trash.filter(function (e) { return e.id !== entryId; });
       if (res.entry) {
         state.entries.unshift(res.entry);
-        state.entries.sort(function (a, b) {
-          if (a.date !== b.date) return b.date.localeCompare(a.date);
-          return (b.createdAt || '').localeCompare(a.createdAt || '');
-        });
+        sortEntriesDesc();
       }
+      saveSnapshotToCache();
       renderAll();
       showToast('已還原至時間軸 ✨');
     } catch (err) {
@@ -929,6 +1380,7 @@
         });
       }
       state.trash = state.trash.filter(function (e) { return e.id !== entryId; });
+      saveSnapshotToCache();
       renderAll();
       showToast('已徹底刪除紀錄與對應雲端相片');
     } catch (err) {
@@ -951,6 +1403,7 @@
         return;
       }
       state.trash = [];
+      saveSnapshotToCache();
       renderAll();
       showToast('已清空垃圾桶（共移除 ' + (res.deletedEntries || 0) + ' 篇紀錄）');
     } catch (err) {
@@ -1037,6 +1490,7 @@
       state.user = res.user || state.user;
       state.meta = res.meta || state.meta;
       persistSession();
+      saveSnapshotToCache();
       renderHeader();
       renderAll();
       renderNextMilestoneBanner();
@@ -1389,19 +1843,23 @@
       return;
     }
     const count = await window.PhotoCache.getCount();
-    el.textContent = '目前手機本機已快取 ' + count + ' 個私密相片檔（縮圖／原圖），清除後不影響雲端原圖，亦不會登出。';
+    el.textContent = '目前手機本機已快取 ' + count + ' 個私密相片檔（縮圖／原圖），清除後不影響雲端原圖，亦不會清除未發送的離線回憶或登出。';
   }
 
   async function clearLocalPhotoCache() {
-    if (!window.confirm('確定要清除手機本機的相片快取嗎？（雲端相片不會受影響，之後瀏覽會自動重新從 Drive 載入）')) {
+    if (!window.confirm('確定要清除手機本機的相片快取嗎？（雲端相片及未發送的離線回憶不會受影響，之後瀏覽會自動重新從 Drive 載入）')) {
       return;
     }
-    showLoading('正在清除相片快取…', '清空本機 IndexedDB 快取中');
+    showLoading('正在清除相片快取…', '清空本機相片快取中');
     try {
       state.photoDataMap = {};
       state.inFlightIds.clear();
       if (window.PhotoCache) {
-        await window.PhotoCache.clearAll();
+        if (window.PhotoCache.clearPhotosOnly) {
+          await window.PhotoCache.clearPhotosOnly();
+        } else {
+          await window.PhotoCache.clearAll();
+        }
       }
       await refreshCacheStats();
       renderTimeline();
@@ -1415,37 +1873,82 @@
   }
 
   /* ==========================================================================
-   * Optimized Mode 2: Private Thumbnail Loader + IndexedDB Cache
+   * Optimized Mode 2: Lazy Private Thumbnail Loader (IntersectionObserver)
    * ======================================================================== */
 
-  async function loadVisibleThumbnails() {
-    const imgs = document.querySelectorAll('img[data-private-id]');
-    const missingIds = [];
+  function ensureThumbObserver() {
+    if (state.thumbObserver || !('IntersectionObserver' in window)) {
+      return state.thumbObserver;
+    }
+    state.thumbObserver = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        if (!entry.isIntersecting) return;
+        const img = entry.target;
+        state.thumbObserver.unobserve(img);
+        const id = img.getAttribute('data-private-id');
+        if (id) {
+          queueThumbnailFetch(id);
+        }
+      });
+    }, { rootMargin: '320px 0px' });
+    return state.thumbObserver;
+  }
+
+  function loadVisibleThumbnails() {
+    const scope = state.activeTab === 'gallery'
+      ? $('panel-gallery')
+      : (state.activeTab === 'timeline' ? $('panel-timeline') : document);
+    const imgs = (scope || document).querySelectorAll('img[data-private-id]');
+    const observer = ensureThumbObserver();
 
     imgs.forEach(function (img) {
       const id = img.getAttribute('data-private-id');
       if (!id) return;
       if (state.photoDataMap[id]) {
-        applyPhotoToDom(id, state.photoDataMap[id]);
-      } else if (!state.inFlightIds.has(id) && missingIds.indexOf(id) === -1) {
-        missingIds.push(id);
+        applyPhotoToDom(id, state.photoDataMap[id], false);
+      } else if (observer) {
+        observer.observe(img);
+      } else {
+        queueThumbnailFetch(id);
       }
     });
+  }
 
-    if (missingIds.length === 0) return;
+  function queueThumbnailFetch(id) {
+    if (!id || state.photoDataMap[id] || state.inFlightIds.has(id)) return;
+    state.thumbQueue.add(id);
+    clearTimeout(state.thumbFlushTimer);
+    state.thumbFlushTimer = setTimeout(flushThumbnailQueue, 40);
+  }
+
+  async function flushThumbnailQueue() {
+    if (state.thumbQueue.size === 0) return;
+    const ids = Array.from(state.thumbQueue);
+    state.thumbQueue.clear();
 
     const needRemote = [];
-    for (let i = 0; i < missingIds.length; i++) {
-      const id = missingIds[i];
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      if (state.photoDataMap[id]) {
+        applyPhotoToDom(id, state.photoDataMap[id], false);
+        continue;
+      }
+      if (state.inFlightIds.has(id)) continue;
       state.inFlightIds.add(id);
       const cached = window.PhotoCache ? await window.PhotoCache.get(id) : null;
       if (cached) {
         state.photoDataMap[id] = cached;
         state.inFlightIds.delete(id);
-        applyPhotoToDom(id, cached);
+        applyPhotoToDom(id, cached, true);
       } else {
         needRemote.push(id);
       }
+    }
+
+    if (needRemote.length === 0) return;
+    if (!navigator.onLine) {
+      needRemote.forEach(function (id) { state.inFlightIds.delete(id); });
+      return;
     }
 
     for (let start = 0; start < needRemote.length; start += PHOTO_BATCH_SIZE) {
@@ -1456,24 +1959,29 @@
           Object.keys(res.photos).forEach(function (id) {
             const dataUrl = res.photos[id];
             state.photoDataMap[id] = dataUrl;
-            applyPhotoToDom(id, dataUrl);
+            applyPhotoToDom(id, dataUrl, true);
             if (window.PhotoCache) {
               window.PhotoCache.set(id, dataUrl);
             }
           });
         }
       } catch (err) {
-        // Retry on refresh
+        // Retry on refresh or next scroll
       } finally {
         batch.forEach(function (id) { state.inFlightIds.delete(id); });
       }
     }
   }
 
-  function applyPhotoToDom(fileId, dataUrl) {
+  function applyPhotoToDom(fileId, dataUrl, animateFade) {
     document.querySelectorAll('img[data-private-id="' + CSS.escape(fileId) + '"]').forEach(function (img) {
-      img.src = dataUrl;
+      if (img.src !== dataUrl) {
+        img.src = dataUrl;
+      }
       img.classList.remove('hidden');
+      if (animateFade) {
+        img.classList.add('loaded');
+      }
     });
     document.querySelectorAll('[data-skeleton-for="' + CSS.escape(fileId) + '"]').forEach(function (skel) {
       skel.remove();
@@ -1481,8 +1989,59 @@
   }
 
   /* ==========================================================================
-   * Lightbox Viewer (#5 Manual HD Original Button + #9 Loading Pop-up)
+   * Lightbox Viewer (Swipe Left/Right + Swipe Down to Close + Manual HD)
    * ======================================================================== */
+
+  function bindLightboxGestures() {
+    const stage = $('lightbox-stage');
+    const imgEl = $('lightbox-img');
+    if (!stage || !imgEl) return;
+
+    stage.addEventListener('touchstart', function (e) {
+      if (!state.lightboxEntry || e.touches.length !== 1) return;
+      state.lbTouchStartX = e.touches[0].clientX;
+      state.lbTouchStartY = e.touches[0].clientY;
+      state.lbTouchActive = true;
+      imgEl.style.transition = 'none';
+    }, { passive: true });
+
+    stage.addEventListener('touchmove', function (e) {
+      if (!state.lbTouchActive || e.touches.length !== 1) return;
+      const dx = e.touches[0].clientX - state.lbTouchStartX;
+      const dy = e.touches[0].clientY - state.lbTouchStartY;
+      if (Math.abs(dx) > Math.abs(dy) && state.lightboxEntry && state.lightboxEntry.photos.length > 1) {
+        imgEl.style.transform = 'translateX(' + Math.round(dx * 0.45) + 'px)';
+      } else if (dy > 0) {
+        imgEl.style.transform = 'translateY(' + Math.round(dy * 0.5) + 'px)';
+      }
+    }, { passive: true });
+
+    function finishSwipe(e) {
+      if (!state.lbTouchActive) return;
+      state.lbTouchActive = false;
+      imgEl.style.transition = 'transform 0.18s ease';
+      imgEl.style.transform = '';
+
+      const touch = (e.changedTouches && e.changedTouches[0]) || null;
+      if (!touch || !state.lightboxEntry) return;
+      const dx = touch.clientX - state.lbTouchStartX;
+      const dy = touch.clientY - state.lbTouchStartY;
+      const photoCount = (state.lightboxEntry.photos || []).length;
+
+      if (photoCount > 1 && Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.15) {
+        stepLightbox(dx < 0 ? 1 : -1);
+      } else if (dy > 75 && dy > Math.abs(dx) * 1.15) {
+        closeLightbox();
+      }
+    }
+
+    stage.addEventListener('touchend', finishSwipe, { passive: true });
+    stage.addEventListener('touchcancel', function () {
+      state.lbTouchActive = false;
+      imgEl.style.transition = 'transform 0.18s ease';
+      imgEl.style.transform = '';
+    }, { passive: true });
+  }
 
   async function openLightbox(entryId, photoIndex) {
     const entry = state.entries.find(function (e) { return e.id === entryId; });
@@ -1512,6 +2071,11 @@
       ' (' + (state.lightboxIndex + 1) + ' / ' + photos.length + ')';
 
     $('lightbox-caption').textContent = [entry.title, entry.content].filter(Boolean).join(' — ');
+
+    const swipeHint = $('lightbox-swipe-hint');
+    if (swipeHint) {
+      swipeHint.textContent = photos.length > 1 ? '左右掃換相 · 向下掃關閉' : '向下掃關閉大圖';
+    }
 
     const nav = $('lightbox-nav');
     if (photos.length > 1) {
@@ -1547,7 +2111,11 @@
     }
 
     // 預設先顯示輕量縮圖，由用戶按「✨ 載入高清原圖」決定是否下載原圖
-    const thumbUrl = state.photoDataMap[photo.thumbId];
+    let thumbUrl = state.photoDataMap[photo.thumbId];
+    if (!thumbUrl && window.PhotoCache) {
+      thumbUrl = await window.PhotoCache.get(photo.thumbId);
+      if (thumbUrl) state.photoDataMap[photo.thumbId] = thumbUrl;
+    }
     if (thumbUrl) {
       imgEl.src = thumbUrl;
     }
@@ -1600,11 +2168,12 @@
 
   function closeLightbox() {
     state.lightboxEntry = null;
+    $('lightbox-img').style.transform = '';
     $('lightbox-modal').classList.add('hidden');
   }
 
   /* ==========================================================================
-   * Composer Modal (#1 Publish Loading Pop-up + #3 Fixed Date Layout)
+   * Composer Modal (Offline-Safe Publish + Auto Outbox Fallback)
    * ======================================================================== */
 
   function openComposer(entryId) {
@@ -1631,6 +2200,7 @@
       restoreDraftFromStorage();
     }
 
+    updateComposerOfflineHint();
     renderMoodPicker();
     renderComposerPreviews();
     $('composer-modal').classList.remove('hidden');
@@ -1772,27 +2342,64 @@
     state.isSubmitting = true;
     $('composer-submit-btn').disabled = true;
     const isEdit = Boolean(state.editingId);
+    const editingIdSnap = state.editingId;
     const totalNew = state.draftNewFiles.length;
+    const uploadedPhotos = state.draftExistingPhotos.slice();
+    const preparedPhotos = [];
 
     showLoading(
       isEdit ? '正在儲存修改…' : '正在發佈回憶…',
-      totalNew > 0 ? '準備處理 ' + totalNew + ' 張相片' : '正在寫入私人 Google Sheet…',
+      totalNew > 0 ? '正在準備 ' + totalNew + ' 張相片…' : '正在寫入私人 Google Sheet…',
       totalNew > 0 ? 8 : 50
     );
 
     try {
-      const uploadedPhotos = state.draftExistingPhotos.slice();
+      // 1. 先在本機壓縮／準備全部新相片，即使無訊號亦能完整存入離線佇列
+      for (let p = 0; p < totalNew; p++) {
+        showLoading(
+          navigator.onLine ? (isEdit ? '正在儲存修改…' : '正在發佈回憶…') : '正在暫存離線回憶…',
+          '正在處理第 ' + (p + 1) + ' / ' + totalNew + ' 張相片…',
+          Math.round(((p + 0.5) / Math.max(1, totalNew)) * 30)
+        );
+        const prepared = await window.ImageUtils.preparePhotoForUpload(state.draftNewFiles[p].file, qualityMode);
+        preparedPhotos.push(prepared);
+      }
 
-      for (let i = 0; i < totalNew; i++) {
-        const item = state.draftNewFiles[i];
-        const pctStart = Math.round(((i + 0.3) / (totalNew + 1)) * 100);
+      // 2. 如果目前無訊號，直接安全暫存到本機離線佇列
+      if (!navigator.onLine) {
+        await enqueueOutboxItem({
+          editingId: editingIdSnap || null,
+          date: date,
+          location: location,
+          title: title,
+          content: content,
+          mood: state.draftMood,
+          tags: tags,
+          uploadedPhotos: uploadedPhotos,
+          remainingPhotos: preparedPhotos
+        });
+        if (!editingIdSnap) localStorage.removeItem(DRAFT_KEY);
+        state.draftNewFiles.forEach(function (f) { URL.revokeObjectURL(f.previewUrl); });
+        state.draftNewFiles = [];
+        state.isSubmitting = false;
+        hideLoading();
+        closeComposer();
+        setActiveTab('timeline');
+        showToast('✈️ 無訊號已安全暫存！有返訊號即時自動補發');
+        return;
+      }
+
+      // 3. 逐張上傳相片（若中途斷線，保留已上傳與未上傳相片自動轉入離線佇列）
+      while (preparedPhotos.length > 0) {
+        const idxDone = totalNew - preparedPhotos.length;
+        const prepared = preparedPhotos[0];
+        const pctStart = 30 + Math.round(((idxDone + 0.3) / (totalNew + 1)) * 60);
         showLoading(
           isEdit ? '正在儲存修改…' : '正在發佈回憶…',
-          '正在私人上傳第 ' + (i + 1) + ' / ' + totalNew + ' 張相片至 Google Drive…',
+          '正在私人上傳第 ' + (idxDone + 1) + ' / ' + totalNew + ' 張相片至 Google Drive…',
           pctStart
         );
 
-        const prepared = await window.ImageUtils.preparePhotoForUpload(item.file, qualityMode);
         const uploadRes = await apiPost('upload_photo', {
           fileName: prepared.fileName,
           mimeType: prepared.mimeType,
@@ -1805,6 +2412,7 @@
         }
 
         uploadedPhotos.push(uploadRes.photo);
+        preparedPhotos.shift();
 
         state.photoDataMap[uploadRes.photo.thumbId] = prepared.thumbDataUrl;
         if (window.PhotoCache) {
@@ -1813,15 +2421,15 @@
 
         showLoading(
           isEdit ? '正在儲存修改…' : '正在發佈回憶…',
-          '已完成上傳第 ' + (i + 1) + ' / ' + totalNew + ' 張相片',
-          Math.round(((i + 1) / (totalNew + 1)) * 100)
+          '已完成上傳第 ' + (idxDone + 1) + ' / ' + totalNew + ' 張相片',
+          30 + Math.round(((idxDone + 1) / (totalNew + 1)) * 60)
         );
       }
 
       showLoading(
         isEdit ? '正在儲存修改…' : '正在發佈回憶…',
         '正在寫入私人 Google Sheet…',
-        92
+        94
       );
 
       const payload = {
@@ -1835,8 +2443,8 @@
       };
 
       let saveRes;
-      if (state.editingId) {
-        payload.id = state.editingId;
+      if (editingIdSnap) {
+        payload.id = editingIdSnap;
         saveRes = await apiPost('update_entry', payload);
       } else {
         saveRes = await apiPost('create_entry', payload);
@@ -1846,18 +2454,16 @@
         throw new Error(saveRes.message || '儲存紀錄失敗');
       }
 
-      if (state.editingId) {
-        const idx = state.entries.findIndex(function (e) { return e.id === state.editingId; });
+      if (editingIdSnap) {
+        const idx = state.entries.findIndex(function (e) { return e.id === editingIdSnap; });
         if (idx !== -1) state.entries[idx] = saveRes.entry;
       } else {
         state.entries.unshift(saveRes.entry);
         localStorage.removeItem(DRAFT_KEY);
       }
 
-      state.entries.sort(function (a, b) {
-        if (a.date !== b.date) return b.date.localeCompare(a.date);
-        return (b.createdAt || '').localeCompare(a.createdAt || '');
-      });
+      sortEntriesDesc();
+      saveSnapshotToCache();
 
       state.draftNewFiles.forEach(function (f) { URL.revokeObjectURL(f.previewUrl); });
       state.draftNewFiles = [];
@@ -1867,6 +2473,32 @@
       renderAll();
       showToast(isEdit ? '已儲存修改 ✨' : '已發佈並同步至 Google Sheet 💕');
     } catch (err) {
+      // 弱訊號／中途斷線保護：自動轉入本機離線佇列，絕不遺失文字與相片！
+      if (isNetworkError(err)) {
+        try {
+          await enqueueOutboxItem({
+            editingId: editingIdSnap || null,
+            date: date,
+            location: location,
+            title: title,
+            content: content,
+            mood: state.draftMood,
+            tags: tags,
+            uploadedPhotos: uploadedPhotos,
+            remainingPhotos: preparedPhotos
+          });
+          if (!editingIdSnap) localStorage.removeItem(DRAFT_KEY);
+          state.draftNewFiles.forEach(function (f) { URL.revokeObjectURL(f.previewUrl); });
+          state.draftNewFiles = [];
+          state.isSubmitting = false;
+          hideLoading();
+          closeComposer();
+          setActiveTab('timeline');
+          showToast('📶 訊號中斷，已自動暫存於手機！有返訊號即時補發');
+          return;
+        } catch (queueErr) {}
+      }
+
       state.isSubmitting = false;
       $('composer-submit-btn').disabled = false;
       hideLoading();
@@ -1875,28 +2507,47 @@
   }
 
   /* ==========================================================================
-   * Like & Soft-Delete (Move to Trash)
+   * In-Place Like Toggle (Zero-Flicker Heart Pop) & Soft-Delete
    * ======================================================================== */
 
-  async function toggleLike(entryId) {
+  function updateLikeButtonDom(btnEl, entry, animatePop) {
+    if (!btnEl || !entry) return;
+    const myEmail = state.user ? state.user.email.toLowerCase() : '';
+    const likedBy = entry.likedBy || [];
+    const iLiked = likedBy.indexOf(myEmail) !== -1;
+    btnEl.classList.toggle('liked', iLiked);
+    btnEl.innerHTML = (iLiked ? '❤️' : '🤍') + (likedBy.length > 0 ? '<span>' + likedBy.length + '</span>' : '');
+    if (animatePop && iLiked) {
+      btnEl.classList.remove('heart-pop');
+      void btnEl.offsetWidth;
+      btnEl.classList.add('heart-pop');
+    }
+  }
+
+  async function toggleLike(entryId, btnEl) {
     const entry = state.entries.find(function (e) { return e.id === entryId; });
     if (!entry || !state.user) return;
+    const targetBtn = btnEl || document.querySelector('[data-action="like"][data-id="' + CSS.escape(entryId) + '"]');
 
     const myEmail = state.user.email.toLowerCase();
     const prev = (entry.likedBy || []).slice();
     const idx = prev.indexOf(myEmail);
     entry.likedBy = idx === -1 ? prev.concat([myEmail]) : prev.filter(function (e) { return e !== myEmail; });
-    renderTimeline();
+    updateLikeButtonDom(targetBtn, entry, true);
 
     try {
       const res = await apiPost('toggle_like', { id: entryId });
       if (res.ok && Array.isArray(res.likedBy)) {
         entry.likedBy = res.likedBy;
-        renderTimeline();
+        updateLikeButtonDom(targetBtn, entry, false);
+        saveSnapshotToCache();
       }
     } catch (err) {
       entry.likedBy = prev;
-      renderTimeline();
+      updateLikeButtonDom(targetBtn, entry, false);
+      if (isNetworkError(err)) {
+        showToast('目前無網絡連線，未能送出心心');
+      }
     }
   }
 
@@ -1917,6 +2568,7 @@
       if (target) {
         state.trash.unshift(target);
       }
+      saveSnapshotToCache();
       renderAll();
       showToast('已移入垃圾桶，可隨時還原或永久刪除');
     } catch (err) {

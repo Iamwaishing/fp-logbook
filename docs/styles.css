@@ -433,11 +433,13 @@ input[type="date"].date-input::-webkit-date-and-time-value {
   position: sticky;
   top: 0;
   z-index: 20;
-  padding: max(14px, env(safe-area-inset-top)) 18px 0;
-  background: rgba(255, 247, 249, 0.92);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  padding: max(12px, env(safe-area-inset-top)) 18px 12px;
+  background: rgba(255, 247, 249, 0.90);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
   border-bottom: 1px solid var(--border);
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .header-top {
@@ -518,45 +520,52 @@ input[type="date"].date-input::-webkit-date-and-time-value {
   flex-shrink: 0;
 }
 
-/* 4-Tab Even Navigation Bar */
-.nav-tabs {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  margin-top: 12px;
+.icon-btn.spinning {
+  animation: spin 0.9s linear infinite;
+  color: var(--rose);
+  border-color: var(--rose);
 }
 
-.nav-tab {
-  height: 40px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--ink-muted);
-  border-bottom: 2px solid transparent;
-  transition: color 0.15s ease, border-color 0.15s ease;
-}
-
-.nav-tab.active {
-  color: var(--ink);
-  font-weight: 600;
-  border-bottom-color: var(--rose);
-}
-
-.nav-badge {
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
-  border-radius: 999px;
-  background: var(--rose-soft);
-  color: var(--rose-deep);
+/* Offline / Auto-sync Network Banner */
+.network-banner {
+  padding: 9px 16px;
   font-size: 12px;
-  font-weight: 600;
-  display: inline-flex;
+  font-weight: 500;
+  line-height: 1.45;
+  text-align: center;
+  border-bottom: 1px solid var(--border);
+}
+
+.network-banner.offline {
+  background: #FFF8EB;
+  color: #855A1E;
+  border-bottom-color: #F5DFB5;
+}
+
+.network-banner.syncing {
+  background: var(--lavender-soft);
+  color: var(--lavender-deep);
+  border-bottom-color: #E3DAFC;
+}
+
+/* Pull-to-Refresh Indicator */
+.ptr-indicator {
+  height: 0;
+  overflow: hidden;
+  display: flex;
   align-items: center;
   justify-content: center;
-  line-height: 1;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--lavender-deep);
+  background: var(--surface-lavender);
+  transition: height 0.18s ease;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.ptr-indicator.pulling {
+  transition: none;
 }
 
 /* Search Drawer */
@@ -1086,38 +1095,213 @@ input[type="date"].date-input::-webkit-date-and-time-value {
   margin-bottom: 10px;
 }
 
-/* Floating Action Button */
-.fab {
+/* ============================================================================
+ * Native iOS Frosted 5-Slot Bottom Tab Bar (v3.0.0)
+ * ========================================================================== */
+
+.bottom-tabbar {
   position: fixed;
-  right: max(18px, calc(50% - 342px));
-  bottom: max(22px, env(safe-area-inset-bottom));
+  bottom: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 100%;
+  max-width: 720px;
   z-index: 30;
-  height: 48px;
-  padding: 0 20px;
-  border-radius: 999px;
-  background: var(--gradient-accent);
-  color: #FFFFFF;
-  font-size: 14px;
-  font-weight: 600;
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  align-items: center;
+  padding: 6px 8px max(12px, env(safe-area-inset-bottom));
+  background: rgba(255, 255, 255, 0.90);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border-top: 1px solid var(--border);
+  box-shadow: 0 -4px 20px rgba(59, 46, 56, 0.05);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.btab {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 4px 0;
+  color: var(--ink-muted);
+  transition: color 0.15s ease, transform 0.12s ease;
+}
+
+.btab:active {
+  transform: scale(0.92);
+}
+
+.btab.active {
+  color: var(--rose);
+}
+
+.btab-icon-wrap {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  box-shadow: var(--shadow-fab);
-  transition: transform 0.15s ease;
 }
 
-.fab:active {
-  transform: scale(0.96);
+.btab-icon {
+  width: 22px;
+  height: 22px;
 }
 
-.fab-plus {
-  font-size: 17px;
+.btab-label {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.1;
+}
+
+.btab.active .btab-label {
+  font-weight: 600;
+}
+
+.btab-badge {
+  position: absolute;
+  top: -5px;
+  right: -10px;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--rose);
+  color: #FFFFFF;
+  font-size: 11px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   line-height: 1;
 }
 
+.btab-center-slot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.btab-add-btn {
+  width: 50px;
+  height: 50px;
+  margin-top: -18px;
+  border-radius: 50%;
+  background: var(--gradient-accent);
+  color: #FFFFFF;
+  font-size: 26px;
+  font-weight: 400;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: var(--shadow-fab);
+  transition: transform 0.14s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.btab-add-btn:active {
+  transform: scale(0.91);
+}
+
+/* Native Animations & Offline Outbox Cards */
+@keyframes panelFadeIn {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.panel-view {
+  animation: panelFadeIn 0.18s ease-out;
+}
+
+@keyframes heartPop {
+  0% { transform: scale(1); }
+  35% { transform: scale(1.36); }
+  70% { transform: scale(0.92); }
+  100% { transform: scale(1); }
+}
+
+.heart-pop {
+  animation: heartPop 0.32s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes photoFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.photo-img.loaded {
+  animation: photoFadeIn 0.24s ease-out;
+}
+
+.outbox-list {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-bottom: 22px;
+}
+
+.outbox-card {
+  background: #FFFBF2;
+  border: 1px solid #F5DFB5;
+  border-radius: var(--radius-lg);
+  padding: 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.outbox-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: #FEF0D1;
+  color: #8A5A12;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.outbox-thumbs {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.outbox-thumbs img {
+  width: 54px;
+  height: 54px;
+  border-radius: 10px;
+  object-fit: cover;
+  border: 1px solid #F0DFC2;
+}
+
+.outbox-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.offline-hint {
+  padding: 11px 13px;
+  border-radius: 12px;
+  background: #FFF8EB;
+  border: 1px solid #F5DFB5;
+  font-size: 12px;
+  line-height: 1.55;
+  color: #855A1E;
+}
+
+.lightbox-swipe-hint {
+  margin-top: 6px;
+  font-size: 12px;
+  color: rgba(235, 218, 230, 0.72);
+}
+
 /* ============================================================================
- * Composer Modal
+ * Composer Modal (Native Slide-up Bottom Sheet)
  * ========================================================================== */
 
 .modal-backdrop {
@@ -1138,6 +1322,11 @@ input[type="date"].date-input::-webkit-date-and-time-value {
   }
 }
 
+@keyframes sheetSlideUp {
+  from { transform: translateY(48px); opacity: 0.7; }
+  to { transform: translateY(0); opacity: 1; }
+}
+
 .composer-sheet {
   width: 100%;
   max-width: 520px;
@@ -1149,11 +1338,24 @@ input[type="date"].date-input::-webkit-date-and-time-value {
   flex-direction: column;
   overflow: hidden;
   box-shadow: 0 24px 60px rgba(38, 29, 36, 0.22);
+  animation: sheetSlideUp 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.sheet-handle {
+  width: 38px;
+  height: 4px;
+  border-radius: 999px;
+  background: #E4D4DE;
+  margin: 8px auto 0;
+  flex-shrink: 0;
 }
 
 @media (min-width: 640px) {
   .composer-sheet {
     border-radius: 24px;
+  }
+  .sheet-handle {
+    display: none;
   }
 }
 
