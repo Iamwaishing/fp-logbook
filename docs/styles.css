@@ -2151,18 +2151,68 @@ body.scroll-locked {
 
 .tmb-info {
   min-width: 0;
+  flex: 1;
   display: flex;
   flex-direction: column;
   gap: 2px;
 }
 
+.tmb-title-wrap {
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  position: relative;
+}
+
+.tmb-title-wrap.is-marquee {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 8px, #000 calc(100% - 14px), transparent 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 8px, #000 calc(100% - 14px), transparent 100%);
+}
+
 .tmb-title {
+  display: inline-block;
   font-size: 13px;
   font-weight: 600;
   color: var(--ink);
-  overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.tmb-title-wrap.is-marquee .tmb-title {
+  display: inline-flex;
+  align-items: center;
+  will-change: transform;
+  animation: tmbMarqueeScroll var(--tmb-marquee-duration, 10s) linear infinite;
+}
+
+.tmb-marquee-copy {
+  display: inline-block;
+  padding-right: 36px;
+}
+
+@keyframes tmbMarqueeScroll {
+  0%, 14% {
+    transform: translateX(0);
+  }
+  88%, 100% {
+    transform: translateX(calc(-1 * var(--tmb-marquee-shift, 50%)));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tmb-title-wrap.is-marquee {
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+  .tmb-title-wrap.is-marquee .tmb-title {
+    animation: none;
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .tmb-title-wrap.is-marquee .tmb-marquee-copy + .tmb-marquee-copy {
+    display: none;
+  }
 }
 
 .tmb-sub {

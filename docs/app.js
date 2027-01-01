@@ -1,10 +1,10 @@
 /**
  * ============================================================================
- * Couple Log Book v3.3.0 — 主應用程式邏輯 (自訂特別日子與紀念日倒數 + 統一本地佇列)
+ * Couple Log Book v3.3.1 — 主應用程式邏輯 (時間軸倒數標題自動走馬燈 + 自訂特別日子)
  * ============================================================================
  */
 (function () {
-  const APP_VERSION = '3.3.0';
+  const APP_VERSION = '3.3.1';
   const SESSION_KEY = 'couple_logbook_session_v1';
   const DRAFT_KEY = 'couple_logbook_draft_v1';
   const SNAPSHOT_KV_KEY = 'snapshot_v1';
@@ -2033,6 +2033,9 @@
 
     if (tab === 'timeline' || tab === 'gallery') {
       loadVisibleThumbnails();
+      if (tab === 'timeline') {
+        requestAnimationFrame(syncMilestoneMarquee);
+      }
     } else if (tab === 'trash') {
       renderTrash();
     } else if (tab === 'settings') {
@@ -2853,7 +2856,10 @@
         tlBanner.classList.add('hidden');
       } else {
         $('tmb-emoji').textContent = next.emoji || '🎉';
-        $('tmb-title').textContent = (next.offset === 0 ? '今日大日子：' : '下一個特別日子：') + next.label;
+        const fullTitle = (next.offset === 0 ? '今日大日子：' : '下一個特別日子：') + next.label;
+        const titleEl = $('tmb-title');
+        titleEl.setAttribute('data-full-title', fullTitle);
+        titleEl.textContent = fullTitle;
         $('tmb-sub').textContent = state.devToolsUnlocked
           ? (next.dateLabel + ' · 點擊管理特別日子與紀念日')
           : (next.dateLabel + (next.offset === 0 ? ' · 記得影張相記低今日 💕' : ' · 即將到來'));
@@ -2863,7 +2869,49 @@
         const chev = tlBanner.querySelector('.tmb-chevron');
         if (chev) chev.classList.toggle('hidden', !state.devToolsUnlocked);
         tlBanner.classList.remove('hidden');
+        requestAnimationFrame(syncMilestoneMarquee);
       }
+    }
+  }
+
+  let marqueeResizeBound = false;
+  function syncMilestoneMarquee() {
+    if (!marqueeResizeBound) {
+      marqueeResizeBound = true;
+      window.addEventListener('resize', syncMilestoneMarquee, { passive: true });
+      window.addEventListener('orientationchange', function () {
+        setTimeout(syncMilestoneMarquee, 120);
+      }, { passive: true });
+    }
+
+    const wrap = $('tmb-title-wrap');
+    const titleEl = $('tmb-title');
+    if (!wrap || !titleEl) return;
+
+    const rawText = titleEl.getAttribute('data-full-title') || titleEl.textContent || '';
+    if (!rawText) return;
+
+    // 還原為單份文字先量度真實闊度（避免重覆量度失準）
+    wrap.classList.remove('is-marquee');
+    wrap.style.removeProperty('--tmb-marquee-shift');
+    wrap.style.removeProperty('--tmb-marquee-duration');
+    titleEl.textContent = rawText;
+
+    const available = wrap.clientWidth;
+    if (available <= 0) return;
+
+    const needed = titleEl.scrollWidth;
+    if (needed > available + 2) {
+      const escaped = escapeHtml(rawText);
+      titleEl.innerHTML =
+        '<span class="tmb-marquee-copy">' + escaped + '</span>' +
+        '<span class="tmb-marquee-copy" aria-hidden="true">' + escaped + '</span>';
+      const firstCopy = titleEl.querySelector('.tmb-marquee-copy');
+      const shiftPx = firstCopy ? Math.ceil(firstCopy.getBoundingClientRect().width) : needed + 36;
+      const durationSec = Math.max(7.5, Math.min(20, +(shiftPx / 32).toFixed(2)));
+      wrap.style.setProperty('--tmb-marquee-shift', shiftPx + 'px');
+      wrap.style.setProperty('--tmb-marquee-duration', durationSec + 's');
+      wrap.classList.add('is-marquee');
     }
   }
 
