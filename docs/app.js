@@ -1,10 +1,10 @@
 /**
  * ============================================================================
- * Couple Log Book v3.2.2 — 主應用程式邏輯 (孤兒相片對賬清理 + 通知零競態同步備份)
+ * Couple Log Book v3.3.0 — 主應用程式邏輯 (自訂特別日子與紀念日倒數 + 統一本地佇列)
  * ============================================================================
  */
 (function () {
-  const APP_VERSION = '3.2.2';
+  const APP_VERSION = '3.3.0';
   const SESSION_KEY = 'couple_logbook_session_v1';
   const DRAFT_KEY = 'couple_logbook_draft_v1';
   const SNAPSHOT_KV_KEY = 'snapshot_v1';
@@ -15,6 +15,7 @@
   const PUSH_PROMPT_DISMISSED_KEY = 'couple_logbook_push_prompt_dismissed_v1';
   const TAB_ORDER = ['timeline', 'gallery', 'trash', 'settings'];
   const MOODS = ['🥰', '✨', '😋', '☕', '🌿', '🎉', '😴', '🥹'];
+  const ANNIV_EMOJIS = ['💕', '👀', '🎂', '✈️', '💍', '🌹', '🏠', '🎓', '🎉', '✨'];
   const PRESET_COLORS = ['#E57C98', '#9E88DC', '#F09A7B', '#6DB3A8', '#74A9DF', '#D99B52'];
   const SPECIAL_MILESTONE_DAYS = [520, 521, 1314, 3344];
   const PHOTO_BATCH_SIZE = 6;
@@ -24,7 +25,7 @@
   const state = {
     sessionToken: null,
     user: null,
-    meta: { coupleTitle: cfg.FALLBACK_TITLE || 'Our Log Book', anniversaryDate: '', pushEnabled: false, vapidPublicKey: '', users: [] },
+    meta: { coupleTitle: cfg.FALLBACK_TITLE || 'Our Log Book', anniversaryDate: '', customAnniversaries: [], pushEnabled: false, vapidPublicKey: '', users: [] },
     entries: [],
     trash: [],
     outbox: [],
@@ -35,7 +36,7 @@
     searchQuery: '',
     photoDataMap: {},
     inFlightIds: new Set(),
-    // Smoothness, Lazy Loading & Durable Sync (v3.2.1)
+    // Smoothness, Lazy Loading & Durable Sync (v3.3.0)
     isSyncing: false,
     isFlushingOutbox: false,
     isFlushingActions: false,
@@ -44,6 +45,7 @@
     pushPrefsSyncTimer: null,
     pushSyncHideTimer: null,
     configSyncHideTimer: null,
+    annivSyncHideTimer: null,
     retryBackoffTimer: null,
     retryAttemptCount: 0,
     outboxProgressMap: {},
@@ -83,6 +85,9 @@
     pushStatusLoaded: false,
     isRefreshingPush: false,
     hasCheckedPushPrompt: false,
+    // Custom Anniversaries Modal
+    editingAnnivId: null,
+    draftAnnivEmoji: '💕',
     // Composer
     editingId: null,
     draftMood: '🥰',
@@ -113,6 +118,7 @@
     bindComposerDragDismiss();
     bindLightboxGestures();
     renderMoodPicker();
+    renderAnnivEmojiPicker();
     renderPresetColors();
     registerServiceWorker();
     updateNetworkBanner();
@@ -188,6 +194,13 @@
     // Trash & Settings actions
     $('empty-trash-btn').addEventListener('click', confirmEmptyTrash);
     $('settings-save-btn').addEventListener('click', saveSettingsConfig);
+    $('timeline-milestone-banner').addEventListener('click', openCustomAnniversariesSection);
+    $('add-anniv-btn').addEventListener('click', function () { openAnnivModal(null); });
+    $('anniv-cancel-btn').addEventListener('click', closeAnnivModal);
+    $('anniv-save-btn').addEventListener('click', saveAnnivModal);
+    $('anniv-modal').addEventListener('click', function (e) {
+      if (e.target === $('anniv-modal')) closeAnnivModal();
+    });
     $('flush-outbox-btn').addEventListener('click', function () { flushOutbox(true); });
     $('clear-cache-btn').addEventListener('click', clearLocalPhotoCache);
     $('scan-orphan-drive-btn').addEventListener('click', scanOrphanDrivePhotos);
@@ -611,6 +624,8 @@
     state.pushDeviceCount = 0;
     state.pushStatusLoaded = false;
     state.pushPrefsEpoch = 0;
+    state.devToolsUnlocked = false;
+    syncDevToolsVisibility();
     state.inFlightIds.clear();
     if (state.thumbObserver) {
       state.thumbObserver.disconnect();
@@ -773,6 +788,25 @@
     }
   }
 
+  function setAnnivSyncPill(mode, text) {
+    const pill = $('anniv-sync-pill');
+    if (!pill) return;
+    clearTimeout(state.annivSyncHideTimer);
+    if (!mode) {
+      pill.className = 'sync-pill hidden';
+      pill.textContent = '';
+      return;
+    }
+    pill.className = 'sync-pill ' + mode;
+    pill.textContent = text;
+    if (mode === 'saved') {
+      state.annivSyncHideTimer = setTimeout(function () {
+        pill.className = 'sync-pill hidden';
+        pill.textContent = '';
+      }, 2400);
+    }
+  }
+
   function writePushPrefsSyncBackup(endpoint, prefs) {
     try {
       localStorage.setItem(PUSH_PREFS_SYNC_BACKUP_KEY, JSON.stringify({
@@ -863,6 +897,7 @@
         return false;
       }
       if (record.type === 'update_config' && item.type === 'update_config') {
+        record.payload = Object.assign({}, item.payload || {}, record.payload || {});
         return false;
       }
       if ((record.type === 'soft_delete' || record.type === 'restore') &&
@@ -899,6 +934,11 @@
     }
     if (payload.anniversaryDate !== undefined) {
       state.meta.anniversaryDate = payload.anniversaryDate;
+    }
+    if (Array.isArray(payload.customAnniversaries)) {
+      state.meta.customAnniversaries = payload.customAnniversaries.map(function (a) {
+        return Object.assign({}, a);
+      });
     }
     const users = (state.meta.users || []).map(function (u) { return Object.assign({}, u); });
     if (users[0]) {
@@ -1010,7 +1050,12 @@
           if (opts.onlyNonLike && (act.type === 'toggle_like' || act.type === 'purge_entry')) continue;
 
           if (act.type === 'update_config') {
-            setConfigSyncPill('syncing', '⏳ 同步中…');
+            if (act.payload && act.payload.customAnniversaries !== undefined) {
+              setAnnivSyncPill('syncing', '⏳ 同步中…');
+            }
+            if (!act.payload || act.payload.coupleTitle !== undefined || act.payload.anniversaryDate !== undefined) {
+              setConfigSyncPill('syncing', '⏳ 同步中…');
+            }
             const res = await apiPost('update_config', act.payload, true, { keepalive: true });
             if (res.ok) {
               await removePendingAction(function (x) { return x.id === act.id; });
@@ -1020,7 +1065,13 @@
               saveSnapshotToCache();
               renderHeader();
               renderNextMilestoneBanner();
-              setConfigSyncPill('saved', '✅ 已同步');
+              renderCustomAnniversariesList();
+              if (act.payload && act.payload.customAnniversaries !== undefined) {
+                setAnnivSyncPill('saved', '✅ 已同步');
+              }
+              if (!act.payload || act.payload.coupleTitle !== undefined || act.payload.anniversaryDate !== undefined) {
+                setConfigSyncPill('saved', '✅ 已同步');
+              }
             }
           } else if (act.type === 'push_unsub') {
             setPushSyncPill('syncing', '⏳ 關閉同步中…');
@@ -1715,7 +1766,7 @@
       const tSig = (trash || []).map(function (t) {
         return t.id + '|' + (t.updatedAt || '') + '|' + (t.purging ? 'P' : 'T') + '|' + ((t.photos || []).length);
       }).join(',');
-      const mSig = [meta.coupleTitle, meta.anniversaryDate, JSON.stringify(meta.users || [])].join('|');
+      const mSig = [meta.coupleTitle, meta.anniversaryDate, JSON.stringify(meta.users || []), JSON.stringify(meta.customAnniversaries || [])].join('|');
       return eSig + '##' + tSig + '##' + mSig;
     } catch (e) {
       return String(Date.now());
@@ -1843,6 +1894,7 @@
       return (
         state.isScrollLocked ||
         !$('composer-modal').classList.contains('hidden') ||
+        !$('anniv-modal').classList.contains('hidden') ||
         !$('lightbox-modal').classList.contains('hidden') ||
         !$('push-prompt-modal').classList.contains('hidden') ||
         !$('loading-overlay').classList.contains('hidden')
@@ -1985,6 +2037,7 @@
       renderTrash();
     } else if (tab === 'settings') {
       populateSettingsForm();
+      renderCustomAnniversariesList();
       renderNextMilestoneBanner();
       renderOutbox();
       refreshPushUi();
@@ -2010,6 +2063,7 @@
 
   function renderAll() {
     renderTrashBadge();
+    renderNextMilestoneBanner();
     renderOutbox();
     renderAuthorFilterPills();
     renderTagChips();
@@ -2018,7 +2072,7 @@
     renderTrash();
     if (state.activeTab === 'settings') {
       populateSettingsForm();
-      renderNextMilestoneBanner();
+      renderCustomAnniversariesList();
       refreshPushUi();
       refreshCacheStats();
     }
@@ -2632,54 +2686,421 @@
     return SPECIAL_MILESTONE_DAYS.indexOf(days) !== -1;
   }
 
-  function computeNextMilestone(anniversaryDate) {
-    if (!anniversaryDate || !/^\d{4}-\d{2}-\d{2}$/.test(anniversaryDate)) return null;
-    const parts = anniversaryDate.split('-').map(Number);
-    const startUtc = Date.UTC(parts[0], parts[1] - 1, parts[2]);
+  function getTodayUtcMs() {
     const now = new Date();
-    const todayUtc = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+    return Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+  }
 
-    // 往後掃描最多 400 天，找出最近的週年紀念日或大日子
-    for (let offset = 0; offset <= 400; offset++) {
-      const checkUtc = todayUtc + offset * 86400000;
-      const diffDays = Math.round((checkUtc - startUtc) / 86400000);
-      if (diffDays < 0) continue;
+  function isLeapYearClient(y) {
+    return (y % 4 === 0 && y % 100 !== 0) || (y % 400 === 0);
+  }
 
-      const dt = new Date(checkUtc);
-      const cy = dt.getUTCFullYear();
-      const cm = dt.getUTCMonth() + 1;
-      const cd = dt.getUTCDate();
-      const daysTogether = diffDays + 1;
-      const years = cy - parts[0];
-      const isLeap = (cy % 4 === 0 && cy % 100 !== 0) || (cy % 400 === 0);
-      const dateLabel = cy + '/' + String(cm).padStart(2, '0') + '/' + String(cd).padStart(2, '0');
+  function formatUtcYmdSlash(utcMs) {
+    const dt = new Date(utcMs);
+    return dt.getUTCFullYear() + '/' + String(dt.getUTCMonth() + 1).padStart(2, '0') + '/' + String(dt.getUTCDate()).padStart(2, '0');
+  }
 
-      const isAnniv = years >= 1 && (
-        (cm === parts[1] && cd === parts[2]) ||
-        (parts[1] === 2 && parts[2] === 29 && !isLeap && cm === 2 && cd === 28)
-      );
-      if (isAnniv) {
-        return { offset: offset, dateLabel: dateLabel, label: '在一起第 ' + years + ' 週年紀念日', emoji: '💍' };
+  function computeCustomAnnivOccurrence(item, todayUtc) {
+    if (!item || !item.date || !/^\d{4}-\d{2}-\d{2}$/.test(item.date)) return null;
+    const parts = item.date.split('-').map(Number);
+    const sy = parts[0];
+    const sm = parts[1];
+    const sd = parts[2];
+    const startUtc = Date.UTC(sy, sm - 1, sd);
+    const emoji = item.emoji || '💕';
+    const isBirthday = /生日|birthday|bday/i.test(item.title || '');
+
+    if (item.repeat === 'once') {
+      const diffDays = Math.round((startUtc - todayUtc) / 86400000);
+      if (diffDays < 0) {
+        return {
+          offset: null,
+          isPast: true,
+          pastDays: -diffDays,
+          elapsedDays: null,
+          dateLabel: formatUtcYmdSlash(startUtc),
+          label: item.title,
+          emoji: emoji,
+          source: 'custom'
+        };
       }
-      if (isMilestoneDayClient(daysTogether)) {
-        return { offset: offset, dateLabel: dateLabel, label: '在一起第 ' + daysTogether + ' 日', emoji: '🎉' };
+      return {
+        offset: diffDays,
+        isPast: false,
+        pastDays: 0,
+        elapsedDays: null,
+        dateLabel: formatUtcYmdSlash(startUtc),
+        label: item.title,
+        emoji: emoji,
+        source: 'custom'
+      };
+    }
+
+    // annual：每年週年提醒（支援 2/29 閏年降級 2/28）
+    const todayDt = new Date(todayUtc);
+    const ty = todayDt.getUTCFullYear();
+    const elapsedDays = todayUtc >= startUtc ? (Math.round((todayUtc - startUtc) / 86400000) + 1) : null;
+
+    let candYear = Math.max(ty, sy);
+    let candMonth = sm;
+    let candDay = (sm === 2 && sd === 29 && !isLeapYearClient(candYear)) ? 28 : sd;
+    let candUtc = Date.UTC(candYear, candMonth - 1, candDay);
+
+    if (candUtc < todayUtc) {
+      candYear++;
+      candDay = (sm === 2 && sd === 29 && !isLeapYearClient(candYear)) ? 28 : sd;
+      candUtc = Date.UTC(candYear, candMonth - 1, candDay);
+    }
+
+    const offset = Math.round((candUtc - todayUtc) / 86400000);
+    const years = candYear - sy;
+    const label = (years >= 1 && !isBirthday)
+      ? (item.title + ' · 第 ' + years + ' 週年')
+      : item.title;
+
+    return {
+      offset: offset,
+      isPast: false,
+      pastDays: 0,
+      elapsedDays: elapsedDays,
+      dateLabel: formatUtcYmdSlash(candUtc),
+      label: label,
+      emoji: emoji,
+      source: 'custom'
+    };
+  }
+
+  function computeNextMilestone(anniversaryDate, customAnniversaries) {
+    const todayUtc = getTodayUtcMs();
+    const candidates = [];
+
+    // 1. 主「在一起日期」嘅最近週年／百日／特別大日子
+    if (anniversaryDate && /^\d{4}-\d{2}-\d{2}$/.test(anniversaryDate)) {
+      const parts = anniversaryDate.split('-').map(Number);
+      const startUtc = Date.UTC(parts[0], parts[1] - 1, parts[2]);
+
+      for (let offset = 0; offset <= 400; offset++) {
+        const checkUtc = todayUtc + offset * 86400000;
+        const diffDays = Math.round((checkUtc - startUtc) / 86400000);
+        if (diffDays < 0) continue;
+
+        const dt = new Date(checkUtc);
+        const cy = dt.getUTCFullYear();
+        const cm = dt.getUTCMonth() + 1;
+        const cd = dt.getUTCDate();
+        const daysTogether = diffDays + 1;
+        const years = cy - parts[0];
+        const isLeap = isLeapYearClient(cy);
+        const dateLabel = cy + '/' + String(cm).padStart(2, '0') + '/' + String(cd).padStart(2, '0');
+
+        const isAnniv = years >= 1 && (
+          (cm === parts[1] && cd === parts[2]) ||
+          (parts[1] === 2 && parts[2] === 29 && !isLeap && cm === 2 && cd === 28)
+        );
+        if (isAnniv) {
+          candidates.push({ offset: offset, dateLabel: dateLabel, label: '在一起第 ' + years + ' 週年紀念日', emoji: '💍', source: 'main' });
+          break;
+        }
+        if (isMilestoneDayClient(daysTogether)) {
+          candidates.push({ offset: offset, dateLabel: dateLabel, label: '在一起第 ' + daysTogether + ' 日', emoji: '🎉', source: 'main' });
+          break;
+        }
       }
     }
-    return null;
+
+    // 2. 所有自訂特別日子（每年週年＋一次性倒數）
+    const customs = Array.isArray(customAnniversaries) ? customAnniversaries : (state.meta.customAnniversaries || []);
+    customs.forEach(function (item) {
+      const occ = computeCustomAnnivOccurrence(item, todayUtc);
+      if (occ && !occ.isPast && typeof occ.offset === 'number') {
+        candidates.push(occ);
+      }
+    });
+
+    if (candidates.length === 0) return null;
+    candidates.sort(function (a, b) {
+      if (a.offset !== b.offset) return a.offset - b.offset;
+      return a.source === 'main' ? -1 : 1;
+    });
+    return candidates[0];
+  }
+
+  function formatCountdownBadge(offset) {
+    if (offset === 0) return '就是今日！💕';
+    if (offset === 1) return '聽日就到！';
+    return '仲有 ' + offset + ' 天';
   }
 
   function renderNextMilestoneBanner() {
-    const el = $('settings-next-milestone');
-    const next = computeNextMilestone(state.meta.anniversaryDate);
-    if (!next) {
-      el.classList.add('hidden');
+    const next = computeNextMilestone(state.meta.anniversaryDate, state.meta.customAnniversaries || []);
+
+    // 1. 設定頁推播卡內嘅倒數橫幅
+    const settingsEl = $('settings-next-milestone');
+    if (settingsEl) {
+      if (!next) {
+        settingsEl.classList.add('hidden');
+      } else {
+        const countdown = formatCountdownBadge(next.offset);
+        settingsEl.textContent = next.emoji + ' 下一個大日子：' + next.label + '（' + next.dateLabel + ' · ' + countdown + '）';
+        settingsEl.classList.remove('hidden');
+      }
+    }
+
+    // 2. 時間軸頂部輕巧「下一個特別日子倒數」小橫幅（平時顯示純倒數；解鎖進階工具後點擊直跳管理卡）
+    const tlBanner = $('timeline-milestone-banner');
+    if (tlBanner) {
+      if (!next) {
+        tlBanner.classList.add('hidden');
+      } else {
+        $('tmb-emoji').textContent = next.emoji || '🎉';
+        $('tmb-title').textContent = (next.offset === 0 ? '今日大日子：' : '下一個特別日子：') + next.label;
+        $('tmb-sub').textContent = state.devToolsUnlocked
+          ? (next.dateLabel + ' · 點擊管理特別日子與紀念日')
+          : (next.dateLabel + (next.offset === 0 ? ' · 記得影張相記低今日 💕' : ' · 即將到來'));
+        const pillEl = $('tmb-pill');
+        pillEl.textContent = formatCountdownBadge(next.offset);
+        pillEl.classList.toggle('is-today', next.offset === 0);
+        const chev = tlBanner.querySelector('.tmb-chevron');
+        if (chev) chev.classList.toggle('hidden', !state.devToolsUnlocked);
+        tlBanner.classList.remove('hidden');
+      }
+    }
+  }
+
+  /* ==========================================================================
+   * Custom Special Dates & Anniversaries Management (Unlocked via 5-Tap Version)
+   * ======================================================================== */
+
+  function syncDevToolsVisibility() {
+    const annivCard = $('custom-anniv-card');
+    if (annivCard) {
+      annivCard.classList.toggle('hidden', !state.devToolsUnlocked);
+    }
+  }
+
+  function openCustomAnniversariesSection() {
+    if (!state.devToolsUnlocked) {
+      const next = computeNextMilestone(state.meta.anniversaryDate, state.meta.customAnniversaries || []);
+      if (next) {
+        showToast(next.emoji + ' ' + next.label + '（' + next.dateLabel + ' · ' + formatCountdownBadge(next.offset) + '）');
+      }
       return;
     }
-    const countdown = next.offset === 0
-      ? '就是今日！💕'
-      : (next.offset === 1 ? '聽日就到啦！' : '仲有 ' + next.offset + ' 天');
-    el.textContent = next.emoji + ' 下一個大日子：' + next.label + '（' + next.dateLabel + ' · ' + countdown + '）';
-    el.classList.remove('hidden');
+    setActiveTab('settings');
+    setTimeout(function () {
+      const card = $('custom-anniv-card');
+      if (card && card.scrollIntoView) {
+        card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    }, 120);
+  }
+
+  function renderAnnivEmojiPicker() {
+    const row = $('anniv-emoji-row');
+    if (!row) return;
+    row.innerHTML = ANNIV_EMOJIS.map(function (em) {
+      const active = state.draftAnnivEmoji === em ? ' active' : '';
+      return '<button type="button" class="anniv-emoji-btn' + active + '" data-anniv-emoji="' + escapeAttr(em) + '">' + em + '</button>';
+    }).join('');
+    row.querySelectorAll('[data-anniv-emoji]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        state.draftAnnivEmoji = btn.getAttribute('data-anniv-emoji') || '💕';
+        renderAnnivEmojiPicker();
+      });
+    });
+  }
+
+  function renderCustomAnniversariesList() {
+    syncDevToolsVisibility();
+    const listEl = $('custom-anniv-list');
+    if (!listEl) return;
+
+    const list = Array.isArray(state.meta.customAnniversaries) ? state.meta.customAnniversaries : [];
+    const hasPendingAnniv = state.pendingActions.some(function (a) {
+      return a.type === 'update_config' && a.payload && a.payload.customAnniversaries !== undefined;
+    });
+    if (hasPendingAnniv) {
+      setAnnivSyncPill(navigator.onLine ? 'syncing' : 'queued', navigator.onLine ? '⏳ 同步中…' : '📦 待連線同步');
+    }
+
+    if (list.length === 0) {
+      listEl.innerHTML =
+        '<div class="anniv-empty-hint">' +
+          '仲未有自訂特別日子～<br />可以記低「👀 第一次見面」、「🎂 對方生日」或「✈️ 下次旅行」等，時間軸同手機推播都會自動提你哋！' +
+        '</div>';
+      return;
+    }
+
+    const todayUtc = getTodayUtcMs();
+    const enriched = list.map(function (item) {
+      return { item: item, occ: computeCustomAnnivOccurrence(item, todayUtc) };
+    });
+
+    // 排序：即將到嚟嘅放最前（越近越前），已過去嘅一次性日子放最後
+    enriched.sort(function (a, b) {
+      const aPast = !a.occ || a.occ.isPast;
+      const bPast = !b.occ || b.occ.isPast;
+      if (aPast !== bPast) return aPast ? 1 : -1;
+      if (!aPast && !bPast) return (a.occ.offset || 0) - (b.occ.offset || 0);
+      return (a.occ ? a.occ.pastDays : 0) - (b.occ ? b.occ.pastDays : 0);
+    });
+
+    listEl.innerHTML = enriched.map(function (entry) {
+      const item = entry.item;
+      const occ = entry.occ;
+      const isOnce = item.repeat === 'once';
+      const isPast = Boolean(occ && occ.isPast);
+      const notifyIcon = item.notify === false ? '🔕' : '🔔';
+
+      let countdownText = '';
+      if (occ) {
+        if (isPast) {
+          countdownText = '已過去 ' + occ.pastDays + ' 天';
+        } else {
+          countdownText = formatCountdownBadge(occ.offset);
+          if (!isOnce && occ.elapsedDays) {
+            countdownText += ' · 已 ' + occ.elapsedDays + ' 天';
+          }
+        }
+      }
+
+      const dateDisplay = (item.date || '').replace(/-/g, '/');
+
+      return (
+        '<div class="anniv-item-card' + (isPast ? ' is-past' : '') + '">' +
+          '<div class="anniv-item-main">' +
+            '<div class="anniv-item-emoji">' + escapeHtml(item.emoji || '💕') + '</div>' +
+            '<div class="anniv-item-info">' +
+              '<div class="anniv-item-title-row">' +
+                '<span class="anniv-item-title">' + escapeHtml(item.title) + '</span>' +
+                '<span class="anniv-mode-tag' + (isOnce ? ' once' : '') + '">' + (isOnce ? '一次性' : '每年週年') + '</span>' +
+                '<span title="' + (item.notify === false ? '已靜音' : '已開啟推播提醒') + '">' + notifyIcon + '</span>' +
+              '</div>' +
+              '<div class="anniv-item-meta">' + escapeHtml(dateDisplay) +
+                (occ && !isPast && occ.label !== item.title ? ' · ' + escapeHtml(occ.label) : '') +
+              '</div>' +
+              (countdownText ? '<div class="anniv-item-countdown">' + escapeHtml(countdownText) + '</div>' : '') +
+            '</div>' +
+          '</div>' +
+          '<div class="anniv-item-actions">' +
+            '<button type="button" class="btn-sm btn-ghost" data-anniv-edit="' + escapeAttr(item.id) + '">編輯</button>' +
+            '<button type="button" class="btn-sm btn-danger-soft" data-anniv-del="' + escapeAttr(item.id) + '" aria-label="刪除">✕</button>' +
+          '</div>' +
+        '</div>'
+      );
+    }).join('');
+
+    listEl.querySelectorAll('[data-anniv-edit]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        openAnnivModal(btn.getAttribute('data-anniv-edit'));
+      });
+    });
+    listEl.querySelectorAll('[data-anniv-del]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        deleteCustomAnniversary(btn.getAttribute('data-anniv-del'));
+      });
+    });
+  }
+
+  function openAnnivModal(annivId) {
+    const list = Array.isArray(state.meta.customAnniversaries) ? state.meta.customAnniversaries : [];
+    const existing = annivId ? list.find(function (x) { return x.id === annivId; }) : null;
+
+    state.editingAnnivId = existing ? existing.id : null;
+    state.draftAnnivEmoji = existing ? (existing.emoji || '💕') : '💕';
+
+    $('anniv-modal-heading').textContent = existing ? '編輯特別日子' : '新增特別日子';
+    $('anniv-title-input').value = existing ? existing.title : '';
+    $('anniv-date-input').value = existing ? existing.date : todayIsoDate();
+    $('anniv-repeat-select').value = existing && existing.repeat === 'once' ? 'once' : 'annual';
+    $('anniv-notify-toggle').checked = existing ? existing.notify !== false : true;
+
+    renderAnnivEmojiPicker();
+    lockBackgroundScroll();
+    openAnimatedModal('anniv-modal');
+  }
+
+  function closeAnnivModal() {
+    closeAnimatedModal('anniv-modal', 240, unlockBackgroundScroll);
+  }
+
+  async function saveAnnivModal() {
+    const title = $('anniv-title-input').value.trim();
+    const date = $('anniv-date-input').value.trim();
+    const repeat = $('anniv-repeat-select').value === 'once' ? 'once' : 'annual';
+    const notify = $('anniv-notify-toggle').checked;
+    const emoji = state.draftAnnivEmoji || '💕';
+
+    if (!title) {
+      showToast('請輸入特別日子名稱（例如：第一次見面）');
+      return;
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      showToast('請選擇有效日期');
+      return;
+    }
+
+    const current = Array.isArray(state.meta.customAnniversaries)
+      ? state.meta.customAnniversaries.map(function (x) { return Object.assign({}, x); })
+      : [];
+
+    if (!state.editingAnnivId && current.length >= 30) {
+      showToast('最多可儲存 30 個自訂特別日子');
+      return;
+    }
+
+    const record = {
+      id: state.editingAnnivId || ('ann_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6)),
+      title: title.slice(0, 40),
+      date: date,
+      emoji: emoji,
+      repeat: repeat,
+      notify: notify
+    };
+
+    if (state.editingAnnivId) {
+      const idx = current.findIndex(function (x) { return x.id === state.editingAnnivId; });
+      if (idx !== -1) current[idx] = record;
+      else current.push(record);
+    } else {
+      current.push(record);
+    }
+
+    const wasEdit = Boolean(state.editingAnnivId);
+    closeAnnivModal();
+    await persistCustomAnniversariesChange(current, wasEdit ? '已更新特別日子 ✨' : '已新增特別日子 🎉');
+  }
+
+  async function deleteCustomAnniversary(annivId) {
+    const current = Array.isArray(state.meta.customAnniversaries) ? state.meta.customAnniversaries : [];
+    const target = current.find(function (x) { return x.id === annivId; });
+    if (!target) return;
+    if (!window.confirm('確定要刪除「' + target.title + '」嗎？')) return;
+
+    const nextList = current.filter(function (x) { return x.id !== annivId; });
+    await persistCustomAnniversariesChange(nextList, '已刪除特別日子');
+  }
+
+  async function persistCustomAnniversariesChange(nextList, toastMsg) {
+    const payload = { customAnniversaries: nextList };
+    applyConfigPayloadToLocalState(payload);
+    state.lastRenderedDataSig = '';
+    persistSession();
+    saveSnapshotToCache();
+    renderCustomAnniversariesList();
+    renderNextMilestoneBanner();
+
+    await upsertPendingAction({ type: 'update_config', payload: payload });
+
+    if (!navigator.onLine) {
+      setAnnivSyncPill('queued', '📦 待連線同步');
+      showToast('已暫存特別日子，有返訊號即時寫入 Google Sheet ✈️');
+      return;
+    }
+
+    setAnnivSyncPill('syncing', '⏳ 儲存中…');
+    showToast(toastMsg || '已儲存特別日子 ✨');
+    flushPendingActions(null, { onlyNonLike: true });
   }
 
   function applyPushPrefsToUi(prefs) {
@@ -2933,10 +3354,21 @@
       state.versionTapCount = 0;
       clearTimeout(state.versionTapTimer);
       state.devToolsUnlocked = !state.devToolsUnlocked;
+      syncDevToolsVisibility();
+      renderCustomAnniversariesList();
+      renderNextMilestoneBanner();
       refreshPushUi();
       showToast(state.devToolsUnlocked
-        ? '🛠️ 已解鎖測試通知按鈕（重開 App 會自動隱藏）'
-        : '已隱藏測試通知按鈕');
+        ? '🛠️ 已解鎖進階工具（特別日子管理＆測試通知，重開 App 會自動隱藏）'
+        : '已隱藏特別日子管理與測試通知');
+      if (state.devToolsUnlocked) {
+        setTimeout(function () {
+          const card = $('custom-anniv-card');
+          if (card && card.scrollIntoView) {
+            card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }
+        }, 120);
+      }
     }
   }
 

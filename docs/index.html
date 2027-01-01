@@ -8,11 +8,11 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="Log Book" />
   <title>Our Log Book</title>
-  <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png?v=3.2.2" />
-  <link rel="icon" type="image/svg+xml" href="./icon.svg?v=3.2.2" />
-  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png?v=3.2.2" />
-  <link rel="manifest" href="./manifest.json?v=3.2.2" />
-  <link rel="stylesheet" href="./styles.css?v=3.2.2" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png?v=3.3.0" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg?v=3.3.0" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png?v=3.3.0" />
+  <link rel="manifest" href="./manifest.json?v=3.3.0" />
+  <link rel="stylesheet" href="./styles.css?v=3.3.0" />
   <!-- Google Identity Services (Official Google Sign-In) -->
   <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
@@ -43,7 +43,7 @@
   </section>
 
   <!-- =================================================================== -->
-  <!-- MAIN APP VIEW (Native Mobile App Shell v3.2.2)                      -->
+  <!-- MAIN APP VIEW (Native Mobile App Shell v3.3.0)                      -->
   <!-- =================================================================== -->
   <div id="app-view" class="app-container hidden">
     <!-- New Version Update Banner (Auto-detected from version.json) -->
@@ -96,6 +96,20 @@
         <div id="author-filter-pills" class="author-pills"></div>
         <span id="entry-count-label" class="count-label"></span>
       </div>
+      <!-- Next Milestone / Custom Anniversary Lightweight Countdown Banner -->
+      <button id="timeline-milestone-banner" class="timeline-milestone-banner hidden" type="button" aria-label="查看特別日子與紀念日設定">
+        <div class="tmb-left">
+          <span id="tmb-emoji" class="tmb-emoji">🎉</span>
+          <div class="tmb-info">
+            <span id="tmb-title" class="tmb-title"></span>
+            <span id="tmb-sub" class="tmb-sub"></span>
+          </div>
+        </div>
+        <div class="tmb-right">
+          <span id="tmb-pill" class="tmb-pill"></span>
+          <span class="tmb-chevron">›</span>
+        </div>
+      </button>
       <!-- Offline Pending Outbox Entries -->
       <div id="outbox-list" class="outbox-list hidden"></div>
       <div id="timeline-list" class="timeline-list"></div>
@@ -178,6 +192,21 @@
           <button id="settings-save-btn" class="btn-lg btn-primary" type="button">儲存設定至 Google Sheet</button>
         </section>
 
+        <!-- Card 1.5: Custom Special Dates & Anniversaries (Hidden behind 5-tap version pill) -->
+        <section id="custom-anniv-card" class="settings-card hidden">
+          <div class="settings-card-head">
+            <div class="settings-version-head">
+              <h2 class="settings-card-title">🗓️ 特別日子與自訂紀念日</h2>
+              <span id="anniv-sync-pill" class="sync-pill hidden"></span>
+            </div>
+            <p class="settings-card-desc">
+              除咗主「在一起日期」外，可以自訂第一次見面、對方生日、下次旅行等特別日子，支援「每年週年」與「一次性倒數」，並於當日＋提前 7 日 &amp; 1 日自動手機推播！
+            </p>
+          </div>
+          <div id="custom-anniv-list" class="custom-anniv-list"></div>
+          <button id="add-anniv-btn" class="btn-lg btn-secondary" type="button">＋ 新增特別日子</button>
+        </section>
+
         <!-- Card 2: Native Push Notifications & Anniversary Milestones -->
         <section class="settings-card">
           <div class="settings-card-head">
@@ -236,7 +265,7 @@
           <button id="clear-cache-btn" class="btn-lg btn-secondary" type="button">清除本機相片快取</button>
         </section>
 
-        <!-- Card 4.5: Cloud Drive Orphan Photo Reconciliation GC (v3.2.2) -->
+        <!-- Card 4.5: Cloud Drive Orphan Photo Reconciliation GC (v3.3.0) -->
         <section class="settings-card">
           <div class="settings-card-head">
             <h2 class="settings-card-title">☁️ 雲端孤兒相片對賬清理</h2>
@@ -264,7 +293,7 @@
           <div class="settings-card-head">
             <div class="settings-version-head">
               <h2 class="settings-card-title">🔄 網站版本與更新</h2>
-              <span id="settings-version-pill" class="version-pill">v3.2.2</span>
+              <span id="settings-version-pill" class="version-pill">v3.3.0</span>
             </div>
             <p id="settings-version-status" class="settings-card-desc">點擊下方按鈕可手動檢查網站是否有新版本。</p>
           </div>
@@ -402,6 +431,52 @@
   </div>
 
   <!-- =================================================================== -->
+  <!-- CUSTOM ANNIVERSARY ADD / EDIT MODAL (Native Slide-Up Bottom Sheet)  -->
+  <!-- =================================================================== -->
+  <div id="anniv-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div id="anniv-sheet" class="composer-sheet">
+      <div class="composer-drag-zone">
+        <div class="sheet-handle"></div>
+        <div class="composer-header">
+          <button id="anniv-cancel-btn" class="btn-sm btn-ghost" type="button">取消</button>
+          <div id="anniv-modal-heading" class="composer-title">新增特別日子</div>
+          <button id="anniv-save-btn" class="btn-sm btn-primary" type="button">儲存</button>
+        </div>
+      </div>
+
+      <div class="composer-body">
+        <div class="field-group">
+          <span class="field-label">揀選圖示</span>
+          <div id="anniv-emoji-row" class="anniv-emoji-row"></div>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="anniv-title-input">特別日子名稱</label>
+          <input id="anniv-title-input" class="field-input" type="text" maxlength="40" placeholder="例如：第一次見面、BB 生日、去日本旅行" />
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="anniv-date-input">日期</label>
+          <input id="anniv-date-input" class="field-input date-input" type="date" />
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="anniv-repeat-select">提醒模式</label>
+          <select id="anniv-repeat-select" class="field-input select-input">
+            <option value="annual">每年週年提醒（如第一次見面、生日）</option>
+            <option value="once">一次性倒數（如旅行、特別約定）</option>
+          </select>
+        </div>
+
+        <label class="toggle-row">
+          <span class="toggle-label">開啟手機推播提醒（當日＋提前 7 日 &amp; 1 日）</span>
+          <input id="anniv-notify-toggle" class="toggle-checkbox" type="checkbox" checked />
+        </label>
+      </div>
+    </div>
+  </div>
+
+  <!-- =================================================================== -->
   <!-- SWIPEABLE LIGHTBOX FULL-SCREEN VIEWER                               -->
   <!-- =================================================================== -->
   <div id="lightbox-modal" class="lightbox hidden" role="dialog" aria-modal="true">
@@ -461,9 +536,9 @@
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <!-- Scripts -->
-  <script src="./config.js?v=3.2.2"></script>
-  <script src="./cache.js?v=3.2.2"></script>
-  <script src="./image-utils.js?v=3.2.2"></script>
-  <script src="./app.js?v=3.2.2"></script>
+  <script src="./config.js?v=3.3.0"></script>
+  <script src="./cache.js?v=3.3.0"></script>
+  <script src="./image-utils.js?v=3.3.0"></script>
+  <script src="./app.js?v=3.3.0"></script>
 </body>
 </html>
