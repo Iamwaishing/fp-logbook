@@ -1,10 +1,10 @@
 /**
  * ============================================================================
- * Couple Log Book v3.3.1 — 主應用程式邏輯 (時間軸倒數標題自動走馬燈 + 自訂特別日子)
+ * Couple Log Book v3.4.0 — 主應用程式邏輯 (作者權限鎖定 + 啟動同步彈窗 + 統一中文日期 + 全文檢視優化)
  * ============================================================================
  */
 (function () {
-  const APP_VERSION = '3.3.1';
+  const APP_VERSION = '3.4.0';
   const SESSION_KEY = 'couple_logbook_session_v1';
   const DRAFT_KEY = 'couple_logbook_draft_v1';
   const SNAPSHOT_KV_KEY = 'snapshot_v1';
@@ -314,6 +314,12 @@
     $('lightbox-modal').addEventListener('click', function (e) {
       if (e.target === $('lightbox-modal')) closeLightbox(false);
     });
+    $('lightbox-bottom').addEventListener('click', function (e) {
+      if (e.target === $('lightbox-bottom') && $('lightbox-modal').classList.contains('is-text-only')) {
+        closeLightbox(false);
+      }
+    });
+    $('lightbox-content').addEventListener('scroll', syncLightboxContentFade, { passive: true });
     document.addEventListener('keydown', function (e) {
       if (!$('lightbox-modal').classList.contains('hidden')) {
         if (e.key === 'Escape') closeLightbox(false);
@@ -371,6 +377,11 @@
 
   function unlockBackgroundScroll() {
     if (!state.isScrollLocked) return;
+    const stillOpen = ['loading-overlay', 'push-prompt-modal', 'anniv-modal', 'lightbox-modal'].some(function (id) {
+      const el = $(id);
+      return el && !el.classList.contains('hidden') && el.classList.contains('is-open');
+    });
+    if (stillOpen) return;
     document.body.classList.remove('scroll-locked');
     document.body.style.top = '';
     window.scrollTo(0, state.scrollLockY);
@@ -526,7 +537,7 @@
       enterApp();
       await loadOutboxFromCache();
       await loadPendingActionsFromCache();
-      await fetchBootstrap(false);
+      await fetchBootstrap(false, { blocking: true });
     } catch (err) {
       showLoginStatus('error', '連線後端失敗：' + err.message);
     }
@@ -570,12 +581,12 @@
       // 啟動即先由本機快取 0 秒秒讀推播狀態（唔搶跑問伺服器，等 fetchBootstrap 補傳完待同步設定先再拉雲端，徹底杜絕舊值倒蓋！）
       refreshPushUi({ silent: true, cacheOnly: true });
 
-      // 有訊號時先自動續傳未完成嘅貼文／設定／心心／續刪，並背景同步最新雲端資料
+      // 有訊號時彈出醒目全屏同步提示並同步最新 Google Sheet 資料，離線則直接保留本機快取秒開
       if (navigator.onLine) {
         if (state.outbox.length > 0) {
           flushOutbox(false);
         }
-        fetchBootstrap(false);
+        fetchBootstrap(false, { blocking: true });
       } else {
         updateNetworkBanner();
       }
@@ -932,9 +943,6 @@
     if (payload.coupleTitle) {
       state.meta.coupleTitle = payload.coupleTitle;
     }
-    if (payload.anniversaryDate !== undefined) {
-      state.meta.anniversaryDate = payload.anniversaryDate;
-    }
     if (Array.isArray(payload.customAnniversaries)) {
       state.meta.customAnniversaries = payload.customAnniversaries.map(function (a) {
         return Object.assign({}, a);
@@ -1053,7 +1061,7 @@
             if (act.payload && act.payload.customAnniversaries !== undefined) {
               setAnnivSyncPill('syncing', '⏳ 同步中…');
             }
-            if (!act.payload || act.payload.coupleTitle !== undefined || act.payload.anniversaryDate !== undefined) {
+            if (!act.payload || act.payload.coupleTitle !== undefined || act.payload.user1Name !== undefined || act.payload.user2Name !== undefined) {
               setConfigSyncPill('syncing', '⏳ 同步中…');
             }
             const res = await apiPost('update_config', act.payload, true, { keepalive: true });
@@ -1069,7 +1077,7 @@
               if (act.payload && act.payload.customAnniversaries !== undefined) {
                 setAnnivSyncPill('saved', '✅ 已同步');
               }
-              if (!act.payload || act.payload.coupleTitle !== undefined || act.payload.anniversaryDate !== undefined) {
+              if (!act.payload || act.payload.coupleTitle !== undefined || act.payload.user1Name !== undefined || act.payload.user2Name !== undefined) {
                 setConfigSyncPill('saved', '✅ 已同步');
               }
             }
@@ -1134,12 +1142,12 @@
             }
           } else if (act.type === 'soft_delete') {
             const res = await apiPost('delete_entry', { id: act.entryId }, true, { keepalive: true });
-            if (res.ok || res.error === 'NOT_FOUND') {
+            if (res.ok || res.error === 'NOT_FOUND' || res.error === 'FORBIDDEN_OWNER') {
               await removePendingAction(function (x) { return x.id === act.id; });
             }
           } else if (act.type === 'restore') {
             const res = await apiPost('restore_entry', { id: act.entryId }, true, { keepalive: true });
-            if (res.ok || res.error === 'NOT_FOUND' || res.error === 'PURGING_IN_PROGRESS') {
+            if (res.ok || res.error === 'NOT_FOUND' || res.error === 'PURGING_IN_PROGRESS' || res.error === 'FORBIDDEN_OWNER') {
               await removePendingAction(function (x) { return x.id === act.id; });
               if (res.ok && res.entry) {
                 const idx = state.entries.findIndex(function (e) { return e.id === res.entry.id; });
@@ -1272,7 +1280,7 @@
           if (res.error === 'NOT_FOUND') {
             res.done = true;
             res.remainingPhotos = 0;
-          } else if (res.error === 'NOT_IN_TRASH') {
+          } else if (res.error === 'NOT_IN_TRASH' || res.error === 'FORBIDDEN_OWNER') {
             await removePendingAction(function (x) { return x.id === act.id; });
             delete state.purgeProgressMap[entryId];
             return { completed: false, networkError: false };
@@ -1490,7 +1498,7 @@
             '<article class="outbox-card" data-outbox-id="' + escapeAttr(item.id) + '">' +
               '<div class="entry-meta" style="margin-bottom:0">' +
                 '<span class="outbox-badge">' + escapeHtml(badgeText) + '</span>' +
-                '<span class="entry-date">' + escapeHtml((item.date || '').replace(/-/g, ' / ')) +
+                '<span class="entry-date">' + escapeHtml(formatDateYmdZh(item.date || '')) +
                   (photoCount > 0 ? ' · 📷 ' + photoCount + ' 張' : '') + '</span>' +
               '</div>' +
               (item.title ? '<h3 class="trash-card-title">' + escapeHtml(item.title) + '</h3>' : '') +
@@ -1773,8 +1781,9 @@
     }
   }
 
-  async function fetchBootstrap(showToastMsg) {
+  async function fetchBootstrap(showToastMsg, options) {
     if (state.isSyncing) return;
+    const blocking = Boolean(options && options.blocking);
     if (!navigator.onLine) {
       updateNetworkBanner();
       if (showToastMsg) showToast('目前無網絡連線，顯示本機快取回憶 ✈️');
@@ -1785,7 +1794,9 @@
     const refreshBtn = $('refresh-btn');
     if (refreshBtn) refreshBtn.classList.add('spinning');
 
-    if (showToastMsg) {
+    if (blocking) {
+      showLoading('正在同步 Google Sheet 資料…', '正從你的私人 Google Sheet 載入最新回憶與設定');
+    } else if (showToastMsg) {
       showToast('正在同步最新回憶…');
     } else if (state.entries.length === 0) {
       $('timeline-list').innerHTML =
@@ -1825,10 +1836,10 @@
       // 3. 若同步期間用戶剛操作咗未完成嘅樂觀變更，重新疊加免畫面閃回舊值
       applyOptimisticPendingOverlay();
 
-      // 4. 偵測雲端有冇上次中斷留低嘅 PURGING 垃圾桶紀錄（即使由另一部機中斷，開 App 即自動續刪）
+      // 4. 偵測雲端有冇自己上次中斷留低嘅 PURGING 垃圾桶紀錄（只自動續刪自己發佈的紀錄）
       for (let t = 0; t < state.trash.length; t++) {
         const tEntry = state.trash[t];
-        if (tEntry.purging && !state.pendingActions.some(function (a) { return a.type === 'purge_entry' && a.entryId === tEntry.id; })) {
+        if (tEntry.purging && isMyEntry(tEntry) && !state.pendingActions.some(function (a) { return a.type === 'purge_entry' && a.entryId === tEntry.id; })) {
           await upsertPendingAction({
             type: 'purge_entry',
             entryId: tEntry.id,
@@ -1858,7 +1869,11 @@
 
       // 靜默刷新推播狀態（首次已預載則保持最新）
       refreshPushUi({ silent: true });
-      maybeShowPushWelcomePrompt();
+      if (blocking) {
+        setTimeout(maybeShowPushWelcomePrompt, 280);
+      } else {
+        maybeShowPushWelcomePrompt();
+      }
 
       // 若有待續刪嘅垃圾桶任務，非阻斷喺背景自動開跑
       if (state.pendingActions.some(function (a) { return a.type === 'purge_entry'; })) {
@@ -1877,6 +1892,7 @@
     } finally {
       state.isSyncing = false;
       if (refreshBtn) refreshBtn.classList.remove('spinning');
+      if (blocking) hideLoading();
     }
   }
 
@@ -2081,6 +2097,25 @@
     }
   }
 
+  function isMyEntry(entry) {
+    if (!entry || !state.user || !state.user.email) return false;
+    return String(entry.authorEmail || '').trim().toLowerCase() === String(state.user.email).trim().toLowerCase();
+  }
+
+  function formatDateYmdZh(ymd) {
+    const s = String(ymd || '').trim();
+    const m = /^(\d{4})[-\/](\d{1,2})[-\/](\d{1,2})$/.exec(s);
+    if (!m) return s;
+    return m[1] + '年' + m[2].padStart(2, '0') + '月' + m[3].padStart(2, '0') + '日';
+  }
+
+  function formatGalleryDateBadge(ymd) {
+    const s = String(ymd || '').trim();
+    const m = /^(\d{4})[-\/](\d{1,2})[-\/](\d{1,2})$/.exec(s);
+    if (!m) return s;
+    return Number(m[2]) + '月' + Number(m[3]) + '日';
+  }
+
   function resolveUserDisplay(email, fallbackName) {
     const lower = String(email || '').toLowerCase();
     const match = (state.meta.users || []).find(function (u) {
@@ -2139,7 +2174,7 @@
       if (state.tagFilter !== 'all' && (e.tags || []).indexOf(state.tagFilter) === -1) return false;
       if (state.searchQuery) {
         const author = resolveUserDisplay(e.authorEmail, e.authorName);
-        const hay = [e.title, e.content, e.location, (e.tags || []).join(' '), author.name, e.date].join(' ').toLowerCase();
+        const hay = [e.title, e.content, e.location, (e.tags || []).join(' '), author.name, e.date, formatDateYmdZh(e.date)].join(' ').toLowerCase();
         if (hay.indexOf(state.searchQuery) === -1) return false;
       }
       return true;
@@ -2165,16 +2200,17 @@
       const author = resolveUserDisplay(entry.authorEmail, entry.authorName);
       const likedBy = entry.likedBy || [];
       const iLiked = likedBy.indexOf(myEmail) !== -1;
+      const canModify = isMyEntry(entry);
 
       const tagsHtml = (entry.tags || []).map(function (t, i) {
         return '<span class="entry-tag ' + (i % 2 === 0 ? 'rose' : 'lavender') + '">#' + escapeHtml(t) + '</span>';
       }).join('');
 
       return (
-        '<article class="entry-card" data-entry-id="' + escapeAttr(entry.id) + '">' +
+        '<article class="entry-card is-clickable" data-entry-id="' + escapeAttr(entry.id) + '">' +
           '<div class="entry-meta">' +
             '<div class="entry-date-loc">' +
-              '<span class="entry-date">' + escapeHtml(entry.date.replace(/-/g, ' / ')) + '</span>' +
+              '<span class="entry-date">' + escapeHtml(formatDateYmdZh(entry.date)) + '</span>' +
               (entry.location ? '<span>·</span><span class="entry-loc">' + escapeHtml(entry.location) + '</span>' : '') +
             '</div>' +
             '<div class="entry-author">' +
@@ -2192,27 +2228,44 @@
               '<button type="button" class="entry-action-btn' + (iLiked ? ' liked' : '') + '" data-action="like" data-id="' + escapeAttr(entry.id) + '">' +
                 (iLiked ? '❤️' : '🤍') + (likedBy.length > 0 ? '<span>' + likedBy.length + '</span>' : '') +
               '</button>' +
-              '<button type="button" class="entry-action-btn" data-action="edit" data-id="' + escapeAttr(entry.id) + '">編輯</button>' +
-              '<button type="button" class="entry-action-btn danger" data-action="delete" data-id="' + escapeAttr(entry.id) + '">刪除</button>' +
+              (canModify
+                ? '<button type="button" class="entry-action-btn" data-action="edit" data-id="' + escapeAttr(entry.id) + '">編輯</button>' +
+                  '<button type="button" class="entry-action-btn danger" data-action="delete" data-id="' + escapeAttr(entry.id) + '">刪除</button>'
+                : '') +
             '</div>' +
           '</div>' +
         '</article>'
       );
     }).join('');
 
+    list.querySelectorAll('.entry-card[data-entry-id]').forEach(function (card) {
+      card.addEventListener('click', function () {
+        openLightbox(card.getAttribute('data-entry-id'), 0);
+      });
+    });
     list.querySelectorAll('[data-open-lightbox]').forEach(function (el) {
-      el.addEventListener('click', function () {
+      el.addEventListener('click', function (e) {
+        e.stopPropagation();
         openLightbox(el.getAttribute('data-open-lightbox'), Number(el.getAttribute('data-photo-idx')));
       });
     });
     list.querySelectorAll('[data-action="like"]').forEach(function (btn) {
-      btn.addEventListener('click', function () { toggleLike(btn.getAttribute('data-id'), btn); });
+      btn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        toggleLike(btn.getAttribute('data-id'), btn);
+      });
     });
     list.querySelectorAll('[data-action="edit"]').forEach(function (btn) {
-      btn.addEventListener('click', function () { openComposer(btn.getAttribute('data-id')); });
+      btn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        openComposer(btn.getAttribute('data-id'));
+      });
     });
     list.querySelectorAll('[data-action="delete"]').forEach(function (btn) {
-      btn.addEventListener('click', function () { confirmSoftDeleteEntry(btn.getAttribute('data-id')); });
+      btn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        confirmSoftDeleteEntry(btn.getAttribute('data-id'));
+      });
     });
 
     loadVisibleThumbnails();
@@ -2277,7 +2330,7 @@
 
     container.innerHTML = months.map(function (m) {
       const items = groups[m];
-      const titleLabel = /^\d{4}-\d{2}$/.test(m) ? m.slice(0, 4) + ' 年 ' + Number(m.slice(5, 7)) + ' 月' : m;
+      const titleLabel = /^\d{4}-\d{2}$/.test(m) ? m.slice(0, 4) + '年' + Number(m.slice(5, 7)) + '月' : m;
       return (
         '<section class="gallery-section">' +
           '<h3 class="gallery-month-title"><span>' + escapeHtml(titleLabel) + '</span><span class="count-label">' + items.length + ' 張</span></h3>' +
@@ -2288,7 +2341,7 @@
               return (
                 '<div class="gallery-item" data-gallery-idx="' + flatIdx + '">' +
                   renderPrivateImgTag(item.photo.thumbId, item.entry.title || '相片') +
-                  '<span class="gallery-date-badge">' + escapeHtml(item.entry.date.slice(5)) + '</span>' +
+                  '<span class="gallery-date-badge">' + escapeHtml(formatGalleryDateBadge(item.entry.date)) + '</span>' +
                 '</div>'
               );
             }).join('') +
@@ -2327,8 +2380,9 @@
   function renderTrash() {
     const list = $('trash-list');
     const count = state.trash.length;
+    const ownCount = state.trash.filter(isMyEntry).length;
     $('trash-count-label').textContent = '垃圾桶共 ' + count + ' 篇紀錄';
-    $('empty-trash-btn').classList.toggle('hidden', count === 0);
+    $('empty-trash-btn').classList.toggle('hidden', ownCount === 0);
 
     if (count === 0) {
       list.innerHTML =
@@ -2341,6 +2395,7 @@
 
     list.innerHTML = state.trash.map(function (entry) {
       const author = resolveUserDisplay(entry.authorEmail, entry.authorName);
+      const canModify = isMyEntry(entry);
       const photoCount = (entry.photos || []).length;
       const pendingPurge = state.pendingActions.find(function (a) {
         return a.type === 'purge_entry' && a.entryId === entry.id;
@@ -2356,12 +2411,21 @@
           : '等待清理 Google Sheet 紀錄…'
       } : null);
 
+      const actionsHtml = canModify
+        ? ('<div class="trash-card-actions">' +
+            (isPurging
+              ? '<button type="button" class="btn-md btn-danger-soft" data-trash-resume-purge="' + escapeAttr(entry.id) + '"' + (prog && prog.active ? ' disabled' : '') + '>↻ 立即續刪</button>'
+              : ('<button type="button" class="btn-md btn-secondary" data-trash-restore="' + escapeAttr(entry.id) + '">↩ 還原紀錄</button>' +
+                 '<button type="button" class="btn-md btn-danger-soft" data-trash-purge="' + escapeAttr(entry.id) + '">🗑 永久刪除</button>')) +
+          '</div>')
+        : '<span class="trash-owner-note">🔒 對方刪除的紀錄（僅作者可操作）</span>';
+
       return (
         '<article class="trash-card' + (isPurging ? ' is-purging' : '') + '" data-trash-id="' + escapeAttr(entry.id) + '">' +
           '<div class="entry-meta" style="margin-bottom:0">' +
             (isPurging
               ? '<span class="purge-badge">' + (prog && prog.active ? '🗑 正在分批清理雲端相片…' : '⏳ 已保留進度，待自動續刪') + '</span>'
-              : '<span class="entry-date">' + escapeHtml(entry.date.replace(/-/g, ' / ')) + '</span>') +
+              : '<span class="entry-date">' + escapeHtml(formatDateYmdZh(entry.date)) + '</span>') +
             '<span class="entry-author">' +
               '<span class="user-dot" style="background:' + escapeAttr(author.color) + '"></span>' +
               '<span>' + escapeHtml(author.name) + '</span>' +
@@ -2370,13 +2434,8 @@
           '</div>' +
           '<h3 class="trash-card-title">' + escapeHtml(entry.title || '（無標題紀錄）') + '</h3>' +
           (entry.content ? '<p class="trash-card-excerpt">' + escapeHtml(entry.content) + '</p>' : '') +
-          '<div class="trash-card-actions">' +
-            (isPurging
-              ? '<button type="button" class="btn-md btn-danger-soft" data-trash-resume-purge="' + escapeAttr(entry.id) + '"' + (prog && prog.active ? ' disabled' : '') + '>↻ 立即續刪</button>'
-              : ('<button type="button" class="btn-md btn-secondary" data-trash-restore="' + escapeAttr(entry.id) + '">↩ 還原紀錄</button>' +
-                 '<button type="button" class="btn-md btn-danger-soft" data-trash-purge="' + escapeAttr(entry.id) + '">🗑 永久刪除</button>')) +
-          '</div>' +
-          (isPurging && prog
+          actionsHtml +
+          (isPurging && prog && canModify
             ? '<div class="card-progress-wrap">' +
                 '<div class="card-progress-row">' +
                   '<span class="card-progress-text">' + escapeHtml(prog.label) + '</span>' +
@@ -2411,6 +2470,10 @@
   async function restoreFromTrash(entryId) {
     const entry = state.trash.find(function (e) { return e.id === entryId; });
     if (!entry) return;
+    if (!isMyEntry(entry)) {
+      showToast('只能還原自己刪除的回憶');
+      return;
+    }
     if (entry.purging) {
       showToast('此紀錄正在永久清理雲端相片，無法還原');
       return;
@@ -2438,6 +2501,10 @@
   async function confirmPermanentDelete(entryId) {
     const entry = state.trash.find(function (e) { return e.id === entryId; });
     if (!entry) return;
+    if (!isMyEntry(entry)) {
+      showToast('只能永久刪除自己發佈的回憶');
+      return;
+    }
     const photoCount = entry.photos ? entry.photos.length : 0;
     const msg = photoCount > 0
       ? '⚠️ 確定要永久刪除這篇紀錄嗎？\n\n將會分批把 ' + photoCount + ' 張雲端相片（原圖及縮圖）移入 Google Drive 垃圾桶，全部清理完成後才刪除 Google Sheet 紀錄。\n\n即使中途閂 App 或斷線，下次打開都會自動續刪，絕不留殘餘檔案！'
@@ -2474,6 +2541,10 @@
 
   async function resumeTrashPurge(entryId) {
     const entry = state.trash.find(function (e) { return e.id === entryId; });
+    if (entry && !isMyEntry(entry)) {
+      showToast('只能清理自己發佈的回憶');
+      return;
+    }
     const photoCount = entry && entry.photos ? entry.photos.length : 0;
     if (!state.pendingActions.some(function (a) { return a.type === 'purge_entry' && a.entryId === entryId; })) {
       await upsertPendingAction({ type: 'purge_entry', entryId: entryId, totalPhotos: photoCount });
@@ -2486,13 +2557,14 @@
   }
 
   async function confirmEmptyTrash() {
-    if (state.trash.length === 0) return;
-    if (!window.confirm('⚠️ 確定要清空整個垃圾桶（共 ' + state.trash.length + ' 篇）嗎？\n\n系統會逐篇分批清理所有雲端相片，每篇清晒先刪除 Google Sheet 紀錄，中途閂 App 重開亦會自動續刪！')) {
+    const myTrash = state.trash.filter(isMyEntry);
+    if (myTrash.length === 0) return;
+    if (!window.confirm('⚠️ 確定要清空你自己喺垃圾桶嘅紀錄（共 ' + myTrash.length + ' 篇）嗎？\n\n系統會逐篇分批清理所有雲端相片，每篇清晒先刪除 Google Sheet 紀錄，中途閂 App 重開亦會自動續刪！')) {
       return;
     }
 
-    for (let i = 0; i < state.trash.length; i++) {
-      const entry = state.trash[i];
+    for (let i = 0; i < myTrash.length; i++) {
+      const entry = myTrash[i];
       const photoCount = entry.photos ? entry.photos.length : 0;
       entry.purging = true;
       if (!state.purgeProgressMap[entry.id]) {
@@ -2576,7 +2648,6 @@
 
   async function saveSettingsConfig() {
     const coupleTitle = $('settings-title').value.trim();
-    const anniversaryDate = $('settings-anniversary').value.trim();
     const user1Name = $('settings-u1-name').value.trim();
     const user1Color = $('settings-u1-color').value.trim();
     const user2Name = $('settings-u2-name').value.trim();
@@ -2587,9 +2658,9 @@
       return;
     }
 
+    // 在一起日期僅可於 Google Sheet Config 分頁修改，網頁端不送出 anniversaryDate
     const payload = {
       coupleTitle: coupleTitle,
-      anniversaryDate: anniversaryDate,
       user1Name: user1Name,
       user1Color: user1Color,
       user2Name: user2Name,
@@ -2698,9 +2769,9 @@
     return (y % 4 === 0 && y % 100 !== 0) || (y % 400 === 0);
   }
 
-  function formatUtcYmdSlash(utcMs) {
+  function formatUtcYmdZh(utcMs) {
     const dt = new Date(utcMs);
-    return dt.getUTCFullYear() + '/' + String(dt.getUTCMonth() + 1).padStart(2, '0') + '/' + String(dt.getUTCDate()).padStart(2, '0');
+    return dt.getUTCFullYear() + '年' + String(dt.getUTCMonth() + 1).padStart(2, '0') + '月' + String(dt.getUTCDate()).padStart(2, '0') + '日';
   }
 
   function computeCustomAnnivOccurrence(item, todayUtc) {
@@ -2721,7 +2792,7 @@
           isPast: true,
           pastDays: -diffDays,
           elapsedDays: null,
-          dateLabel: formatUtcYmdSlash(startUtc),
+          dateLabel: formatUtcYmdZh(startUtc),
           label: item.title,
           emoji: emoji,
           source: 'custom'
@@ -2732,7 +2803,7 @@
         isPast: false,
         pastDays: 0,
         elapsedDays: null,
-        dateLabel: formatUtcYmdSlash(startUtc),
+        dateLabel: formatUtcYmdZh(startUtc),
         label: item.title,
         emoji: emoji,
         source: 'custom'
@@ -2766,7 +2837,7 @@
       isPast: false,
       pastDays: 0,
       elapsedDays: elapsedDays,
-      dateLabel: formatUtcYmdSlash(candUtc),
+      dateLabel: formatUtcYmdZh(candUtc),
       label: label,
       emoji: emoji,
       source: 'custom'
@@ -2794,7 +2865,7 @@
         const daysTogether = diffDays + 1;
         const years = cy - parts[0];
         const isLeap = isLeapYearClient(cy);
-        const dateLabel = cy + '/' + String(cm).padStart(2, '0') + '/' + String(cd).padStart(2, '0');
+        const dateLabel = cy + '年' + String(cm).padStart(2, '0') + '月' + String(cd).padStart(2, '0') + '日';
 
         const isAnniv = years >= 1 && (
           (cm === parts[1] && cd === parts[2]) ||
@@ -2878,9 +2949,15 @@
   function syncMilestoneMarquee() {
     if (!marqueeResizeBound) {
       marqueeResizeBound = true;
-      window.addEventListener('resize', syncMilestoneMarquee, { passive: true });
+      window.addEventListener('resize', function () {
+        syncMilestoneMarquee();
+        syncLightboxDetailUi();
+      }, { passive: true });
       window.addEventListener('orientationchange', function () {
-        setTimeout(syncMilestoneMarquee, 120);
+        setTimeout(function () {
+          syncMilestoneMarquee();
+          syncLightboxDetailUi();
+        }, 120);
       }, { passive: true });
     }
 
@@ -3012,7 +3089,7 @@
         }
       }
 
-      const dateDisplay = (item.date || '').replace(/-/g, '/');
+      const dateDisplay = formatDateYmdZh(item.date || '');
 
       return (
         '<div class="anniv-item-card' + (isPast ? ' is-past' : '') + '">' +
@@ -4060,18 +4137,72 @@
     }, { passive: true });
   }
 
+  function syncLightboxTitleMarquee() {
+    const modal = $('lightbox-modal');
+    const wrap = $('lightbox-title-wrap');
+    const titleEl = $('lightbox-title');
+    if (!modal || modal.classList.contains('hidden') || !wrap || wrap.classList.contains('hidden') || !titleEl) return;
+
+    const rawText = titleEl.getAttribute('data-full-title') || titleEl.textContent || '';
+    if (!rawText) return;
+
+    wrap.classList.remove('is-marquee');
+    wrap.style.removeProperty('--lb-marquee-shift');
+    wrap.style.removeProperty('--lb-marquee-duration');
+    titleEl.textContent = rawText;
+
+    const available = wrap.clientWidth;
+    if (available <= 0) return;
+
+    const needed = titleEl.scrollWidth;
+    if (needed > available + 2) {
+      const escaped = escapeHtml(rawText);
+      titleEl.innerHTML =
+        '<span class="lb-marquee-copy">' + escaped + '</span>' +
+        '<span class="lb-marquee-copy" aria-hidden="true">' + escaped + '</span>';
+      const firstCopy = titleEl.querySelector('.lb-marquee-copy');
+      const shiftPx = firstCopy ? Math.ceil(firstCopy.getBoundingClientRect().width) : needed + 40;
+      const durationSec = Math.max(7.5, Math.min(22, +(shiftPx / 34).toFixed(2)));
+      wrap.style.setProperty('--lb-marquee-shift', shiftPx + 'px');
+      wrap.style.setProperty('--lb-marquee-duration', durationSec + 's');
+      wrap.classList.add('is-marquee');
+    }
+  }
+
+  function syncLightboxContentFade() {
+    const modal = $('lightbox-modal');
+    const wrap = $('lightbox-content-wrap');
+    const el = $('lightbox-content');
+    if (!modal || modal.classList.contains('hidden') || !wrap || wrap.classList.contains('hidden') || !el) {
+      if (wrap) wrap.classList.remove('has-more-below');
+      return;
+    }
+    const overflow = el.scrollHeight > el.clientHeight + 4;
+    const atBottom = (el.scrollTop + el.clientHeight) >= (el.scrollHeight - 4);
+    wrap.classList.toggle('has-more-below', overflow && !atBottom);
+  }
+
+  function syncLightboxDetailUi() {
+    syncLightboxTitleMarquee();
+    syncLightboxContentFade();
+  }
+
   async function openLightbox(entryId, photoIndex) {
     const entry = state.entries.find(function (e) { return e.id === entryId; });
-    if (!entry || !entry.photos || !entry.photos.length) return;
+    if (!entry) return;
+    const photos = Array.isArray(entry.photos) ? entry.photos : [];
     state.lightboxSource = 'timeline';
-    state.lightboxItems = entry.photos.map(function (p) { return { entry: entry, photo: p }; });
-    state.lightboxIndex = Math.max(0, Math.min(photoIndex, state.lightboxItems.length - 1));
+    state.lightboxItems = photos.length > 0
+      ? photos.map(function (p) { return { entry: entry, photo: p }; })
+      : [{ entry: entry, photo: null }];
+    state.lightboxIndex = Math.max(0, Math.min(photoIndex || 0, state.lightboxItems.length - 1));
     state.lbSwipeDir = 0;
     const modal = $('lightbox-modal');
     const imgEl = $('lightbox-img');
     modal.style.backgroundColor = '';
     imgEl.style.transition = '';
     imgEl.style.transform = '';
+    lockBackgroundScroll();
     openAnimatedModal('lightbox-modal');
     await renderLightboxPhoto();
   }
@@ -4087,6 +4218,7 @@
     modal.style.backgroundColor = '';
     imgEl.style.transition = '';
     imgEl.style.transform = '';
+    lockBackgroundScroll();
     openAnimatedModal('lightbox-modal');
     await renderLightboxPhoto();
   }
@@ -4117,18 +4249,76 @@
     if (!current) return;
     const entry = current.entry;
     const photo = current.photo;
+    const isTextOnly = !photo;
     const totalCount = state.lightboxItems.length;
     const idxSnap = state.lightboxIndex;
-    const photoIdSnap = photo.thumbId || photo.fullId;
     const author = resolveUserDisplay(entry.authorEmail, entry.authorName);
 
+    const modal = $('lightbox-modal');
+    modal.classList.toggle('is-text-only', isTextOnly);
+
     $('lightbox-meta').textContent =
-      entry.date.replace(/-/g, ' / ') + ' · ' + author.name +
+      formatDateYmdZh(entry.date) + ' · ' + author.name +
+      (entry.mood ? ' ' + entry.mood : '') +
       (entry.location ? ' · ' + entry.location : '') +
-      ' (' + (state.lightboxIndex + 1) + ' / ' + totalCount + ')';
+      (!isTextOnly ? ' (' + (state.lightboxIndex + 1) + ' / ' + totalCount + ')' : '');
 
-    $('lightbox-caption').textContent = [entry.title, entry.content].filter(Boolean).join(' — ');
+    // 標題（靠左單行＋過長自動走馬燈）與文字內容（下方完整顯示＋可捲動漸隱）
+    const detailBox = $('lightbox-detail-box');
+    const titleWrap = $('lightbox-title-wrap');
+    const titleEl = $('lightbox-title');
+    const contentWrap = $('lightbox-content-wrap');
+    const contentEl = $('lightbox-content');
+    const titleText = String(entry.title || '').trim();
+    const contentText = String(entry.content || '').trim();
 
+    if (titleText) {
+      titleEl.setAttribute('data-full-title', titleText);
+      titleEl.textContent = titleText;
+      titleWrap.classList.remove('hidden', 'is-marquee');
+    } else {
+      titleEl.removeAttribute('data-full-title');
+      titleEl.textContent = '';
+      titleWrap.classList.add('hidden');
+      titleWrap.classList.remove('is-marquee');
+    }
+
+    if (contentText) {
+      contentEl.textContent = contentText;
+      contentEl.scrollTop = 0;
+      contentWrap.classList.remove('hidden', 'has-more-below');
+    } else {
+      contentEl.textContent = '';
+      contentWrap.classList.add('hidden');
+      contentWrap.classList.remove('has-more-below');
+    }
+
+    detailBox.classList.toggle('hidden', !titleText && !contentText);
+    requestAnimationFrame(syncLightboxDetailUi);
+    setTimeout(syncLightboxDetailUi, 80);
+
+    const controlsEl = $('lightbox-controls');
+    const nav = $('lightbox-nav');
+    const imgEl = $('lightbox-img');
+    const badgeEl = $('lightbox-hd-badge');
+    const loadHdBtn = $('lightbox-load-hd-btn');
+    const dlEl = $('lightbox-download');
+
+    if (isTextOnly) {
+      if (controlsEl) controlsEl.classList.add('hidden');
+      loadHdBtn.classList.add('hidden');
+      dlEl.classList.add('hidden');
+      nav.innerHTML = '';
+      nav.classList.add('hidden');
+      imgEl.removeAttribute('src');
+      badgeEl.textContent = '';
+      return;
+    }
+
+    if (controlsEl) controlsEl.classList.remove('hidden');
+    nav.classList.toggle('hidden', totalCount <= 1);
+
+    const photoIdSnap = photo.thumbId || photo.fullId;
     const swipeHint = $('lightbox-swipe-hint');
     if (swipeHint) {
       swipeHint.textContent = totalCount > 1
@@ -4136,7 +4326,6 @@
         : '向下掃關閉大圖';
     }
 
-    const nav = $('lightbox-nav');
     if (totalCount > 1) {
       nav.innerHTML =
         '<button type="button" class="btn-sm btn-lightbox" id="lb-prev">← 上一張</button>' +
@@ -4146,11 +4335,6 @@
     } else {
       nav.innerHTML = '';
     }
-
-    const imgEl = $('lightbox-img');
-    const badgeEl = $('lightbox-hd-badge');
-    const loadHdBtn = $('lightbox-load-hd-btn');
-    const dlEl = $('lightbox-download');
 
     // 套用左右滑動切換動畫
     imgEl.classList.remove('lb-slide-right', 'lb-slide-left');
@@ -4211,7 +4395,7 @@
               window.PhotoCache.set(photo.thumbId, fetchedUrl);
             }
             const cur = state.lightboxItems[state.lightboxIndex];
-            if (cur && (cur.photo.thumbId || cur.photo.fullId) === photoIdSnap) {
+            if (cur && cur.photo && (cur.photo.thumbId || cur.photo.fullId) === photoIdSnap) {
               imgEl.src = fetchedUrl;
               badgeEl.textContent = '目前顯示快速縮圖';
             }
@@ -4247,7 +4431,7 @@
       }
 
       const active = state.lightboxItems[state.lightboxIndex];
-      if (!active || state.lightboxIndex !== idxSnap || active.photo.fullId !== fullIdSnap) {
+      if (!active || !active.photo || state.lightboxIndex !== idxSnap || active.photo.fullId !== fullIdSnap) {
         return;
       }
 
@@ -4275,13 +4459,17 @@
     }
     closeAnimatedModal('lightbox-modal', 240, function () {
       state.lightboxItems = [];
-      if (modal) modal.style.backgroundColor = '';
+      if (modal) {
+        modal.style.backgroundColor = '';
+        modal.classList.remove('is-text-only');
+      }
       if (imgEl) {
         imgEl.style.transition = '';
         imgEl.style.transform = '';
         imgEl.style.opacity = '';
         imgEl.classList.remove('lb-slide-right', 'lb-slide-left');
       }
+      unlockBackgroundScroll();
     });
   }
 
@@ -4343,13 +4531,16 @@
   }
 
   function openComposer(entryId) {
-    state.editingId = entryId;
-    state.draftNewFiles = [];
-    $('composer-submit-btn').disabled = false;
-
     if (entryId) {
       const entry = state.entries.find(function (e) { return e.id === entryId; });
       if (!entry) return;
+      if (!isMyEntry(entry)) {
+        showToast('只能編輯自己發佈的回憶');
+        return;
+      }
+      state.editingId = entryId;
+      state.draftNewFiles = [];
+      $('composer-submit-btn').disabled = false;
       $('composer-heading').textContent = '編輯生活紀錄';
       $('composer-submit-btn').textContent = '儲存';
       $('composer-date').value = entry.date;
@@ -4360,6 +4551,9 @@
       state.draftMood = entry.mood || '🥰';
       state.draftExistingPhotos = (entry.photos || []).slice();
     } else {
+      state.editingId = null;
+      state.draftNewFiles = [];
+      $('composer-submit-btn').disabled = false;
       $('composer-heading').textContent = '新增生活紀錄';
       $('composer-submit-btn').textContent = '發佈';
       state.draftExistingPhotos = [];
@@ -4775,12 +4969,17 @@
   }
 
   async function confirmSoftDeleteEntry(entryId) {
+    const target = state.entries.find(function (e) { return e.id === entryId; });
+    if (!target) return;
+    if (!isMyEntry(target)) {
+      showToast('只能刪除自己發佈的回憶');
+      return;
+    }
     if (!window.confirm('確定要將呢篇回憶移入垃圾桶嗎？（之後可於「垃圾桶」分頁還原或永久刪除）')) {
       return;
     }
 
     // 樂觀即時移入垃圾桶 + 寫入本機待同步佇列 + keepalive 背景送出
-    const target = state.entries.find(function (e) { return e.id === entryId; });
     state.entries = state.entries.filter(function (e) { return e.id !== entryId; });
     if (target && !state.trash.some(function (t) { return t.id === target.id; })) {
       state.trash.unshift(target);

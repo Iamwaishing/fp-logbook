@@ -8,11 +8,11 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="Log Book" />
   <title>Our Log Book</title>
-  <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png?v=3.3.1" />
-  <link rel="icon" type="image/svg+xml" href="./icon.svg?v=3.3.1" />
-  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png?v=3.3.1" />
-  <link rel="manifest" href="./manifest.json?v=3.3.1" />
-  <link rel="stylesheet" href="./styles.css?v=3.3.1" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png?v=3.4.0" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg?v=3.4.0" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png?v=3.4.0" />
+  <link rel="manifest" href="./manifest.json?v=3.4.0" />
+  <link rel="stylesheet" href="./styles.css?v=3.4.0" />
   <!-- Google Identity Services (Official Google Sign-In) -->
   <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
@@ -43,7 +43,7 @@
   </section>
 
   <!-- =================================================================== -->
-  <!-- MAIN APP VIEW (Native Mobile App Shell v3.3.1)                      -->
+  <!-- MAIN APP VIEW (Native Mobile App Shell v3.4.0)                      -->
   <!-- =================================================================== -->
   <div id="app-view" class="app-container hidden">
     <!-- New Version Update Banner (Auto-detected from version.json) -->
@@ -157,8 +157,9 @@
           </div>
 
           <div class="field-group">
-            <label class="field-label" for="settings-anniversary">在一起日期（自動計算第 N 天）</label>
-            <input id="settings-anniversary" class="field-input date-input" type="date" />
+            <label class="field-label" for="settings-anniversary">在一起日期</label>
+            <input id="settings-anniversary" class="field-input date-input" type="date" disabled />
+            <span class="field-hint">🔒 如需修改，請直接於 Google Sheet 的 Config 分頁更改</span>
           </div>
 
           <div class="member-config-box">
@@ -267,7 +268,7 @@
           <button id="clear-cache-btn" class="btn-lg btn-secondary" type="button">清除本機相片快取</button>
         </section>
 
-        <!-- Card 4.5: Cloud Drive Orphan Photo Reconciliation GC (v3.3.1) -->
+        <!-- Card 4.5: Cloud Drive Orphan Photo Reconciliation GC (v3.4.0) -->
         <section class="settings-card">
           <div class="settings-card-head">
             <h2 class="settings-card-title">☁️ 雲端孤兒相片對賬清理</h2>
@@ -295,7 +296,7 @@
           <div class="settings-card-head">
             <div class="settings-version-head">
               <h2 class="settings-card-title">🔄 網站版本與更新</h2>
-              <span id="settings-version-pill" class="version-pill">v3.3.1</span>
+              <span id="settings-version-pill" class="version-pill">v3.4.0</span>
             </div>
             <p id="settings-version-status" class="settings-card-desc">點擊下方按鈕可手動檢查網站是否有新版本。</p>
           </div>
@@ -479,7 +480,7 @@
   </div>
 
   <!-- =================================================================== -->
-  <!-- SWIPEABLE LIGHTBOX FULL-SCREEN VIEWER                               -->
+  <!-- SWIPEABLE LIGHTBOX & POST DETAIL FULL-SCREEN VIEWER                 -->
   <!-- =================================================================== -->
   <div id="lightbox-modal" class="lightbox hidden" role="dialog" aria-modal="true">
     <div class="lightbox-top">
@@ -493,9 +494,19 @@
       <div id="lightbox-swipe-hint" class="lightbox-swipe-hint">左右掃換相 · 向下掃關閉</div>
     </div>
 
-    <div class="lightbox-bottom">
-      <div id="lightbox-caption" class="lightbox-caption"></div>
-      <div class="lightbox-controls">
+    <div id="lightbox-bottom" class="lightbox-bottom">
+      <div id="lightbox-detail-box" class="lb-detail-box hidden">
+        <div id="lightbox-title-wrap" class="lb-title-wrap hidden">
+          <div id="lightbox-title" class="lb-title"></div>
+        </div>
+        <div id="lightbox-content-wrap" class="lb-content-wrap hidden">
+          <div id="lightbox-content" class="lb-content"></div>
+          <div class="lb-scroll-cue" aria-hidden="true">
+            <svg viewBox="0 0 20 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 3l6 6 6-6"/></svg>
+          </div>
+        </div>
+      </div>
+      <div id="lightbox-controls" class="lightbox-controls">
         <button id="lightbox-load-hd-btn" class="btn-md btn-primary hidden" type="button">✨ 載入高清原圖</button>
         <a id="lightbox-download" class="btn-md btn-lightbox hidden" download="photo.jpg">⬇ 儲存原圖</a>
       </div>
@@ -538,9 +549,9 @@
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <!-- Scripts -->
-  <script src="./config.js?v=3.3.1"></script>
-  <script src="./cache.js?v=3.3.1"></script>
-  <script src="./image-utils.js?v=3.3.1"></script>
-  <script src="./app.js?v=3.3.1"></script>
+  <script src="./config.js?v=3.4.0"></script>
+  <script src="./cache.js?v=3.4.0"></script>
+  <script src="./image-utils.js?v=3.4.0"></script>
+  <script src="./app.js?v=3.4.0"></script>
 </body>
 </html>
